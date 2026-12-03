@@ -1,36 +1,48 @@
 import { describe, expect, it } from 'vitest';
 import path from 'node:path';
-import { computeChangeset, sandboxWriteGuard } from './wiki-sync.js';
+import { computeChangeset, sandboxToolGuard } from './wiki-sync.js';
 
 const TMP = '/tmp/pinloom-sync-abc';
 
-describe('sandboxWriteGuard (containment)', () => {
+describe('sandboxToolGuard (containment)', () => {
   it('allows a relative write under the sandbox', () => {
-    expect(sandboxWriteGuard(TMP, 'Write', { file_path: 'pages/x.md' }).behavior).toBe('allow');
+    expect(sandboxToolGuard(TMP, 'Write', { file_path: 'pages/x.md' }).behavior).toBe('allow');
   });
   it('allows an absolute write INSIDE the sandbox', () => {
     expect(
-      sandboxWriteGuard(TMP, 'Write', { file_path: path.join(TMP, 'pages/x.md') }).behavior,
+      sandboxToolGuard(TMP, 'Write', { file_path: path.join(TMP, 'pages/x.md') }).behavior,
+    ).toBe('allow');
+  });
+  it('accepts every spelling of the sandbox dir (macOS /var vs /private/var)', () => {
+    const roots = ['/var/folders/x/T/pinloom-sync-abc', '/private/var/folders/x/T/pinloom-sync-abc'];
+    expect(
+      sandboxToolGuard(roots, 'Edit', {
+        file_path: '/private/var/folders/x/T/pinloom-sync-abc/pages/a.md',
+      }).behavior,
     ).toBe('allow');
   });
   it('DENIES an absolute write to the real wiki (sandbox escape)', () => {
-    const r = sandboxWriteGuard(TMP, 'Write', {
+    const r = sandboxToolGuard(TMP, 'Write', {
       file_path: '/Users/me/.pinloom/wiki/pages/x.md',
     });
     expect(r.behavior).toBe('deny');
   });
   it('DENIES a path-traversal escape', () => {
-    expect(sandboxWriteGuard(TMP, 'Edit', { file_path: '../../etc/passwd' }).behavior).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'Edit', { file_path: '../../etc/passwd' }).behavior).toBe('deny');
   });
-  it('allows read-only tools regardless of path', () => {
-    expect(sandboxWriteGuard(TMP, 'Read', { file_path: '/anywhere' }).behavior).toBe('allow');
-    expect(sandboxWriteGuard(TMP, 'Glob', { pattern: '**' }).behavior).toBe('allow');
+  it('confines reads to the sandbox too', () => {
+    expect(sandboxToolGuard(TMP, 'Read', { file_path: '/Users/me/.ssh/id_rsa' }).behavior).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'Grep', { pattern: 'x', path: '/Users/me' }).behavior).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'Glob', { pattern: '**' }).behavior).toBe('allow'); // cwd
+    expect(sandboxToolGuard(TMP, 'Read', { file_path: 'pages/a.md' }).behavior).toBe('allow');
   });
-  it('guards Edit + NotebookEdit too', () => {
-    expect(sandboxWriteGuard(TMP, 'Edit', { file_path: '/outside.md' }).behavior).toBe('deny');
+  it('DENIES every tool outside the sandbox set', () => {
+    expect(sandboxToolGuard(TMP, 'Bash', { command: 'ls' }).behavior).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'WebFetch', { url: 'https://x' }).behavior).toBe('deny');
     expect(
-      sandboxWriteGuard(TMP, 'NotebookEdit', { notebook_path: '/outside.ipynb' }).behavior,
+      sandboxToolGuard(TMP, 'NotebookEdit', { notebook_path: 'pages/x.ipynb' }).behavior,
     ).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'toString', {}).behavior).toBe('deny');
   });
 });
 

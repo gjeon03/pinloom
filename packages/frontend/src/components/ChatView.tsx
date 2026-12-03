@@ -1478,13 +1478,19 @@ export function ChatView({ session, onPinChange, onSessionUpdate }: Props) {
           result.skipped && result.skipped > 0
             ? ` (${result.skipped}개는 이미 검토 대기 중)`
             : '';
+        const moreNote = result.hasMore ? ' · 대화가 길어 앞부분만 처리했어요' : '';
         notifications.resolve(
           notifId,
-          `${result.staged}개 변경이 검토 대기 — Proposals에서 확인${skippedNote}`,
+          `${result.staged}개 변경이 검토 대기 — Proposals에서 확인${skippedNote}${moreNote}`,
         );
         navigate('/wiki/proposals');
       } else {
-        notifications.resolve(notifId, '새로 담을 지식이 없어요');
+        notifications.resolve(
+          notifId,
+          result.hasMore
+            ? '이번 구간엔 담을 지식이 없어요 — 다시 Sync하면 남은 대화를 이어서 처리해요'
+            : '새로 담을 지식이 없어요',
+        );
       }
     } catch (err) {
       notifications.fail(

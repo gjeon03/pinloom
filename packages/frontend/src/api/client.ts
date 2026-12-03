@@ -625,6 +625,8 @@ export const api = {
       batchId?: string;
       messageCount: number;
       syncedThroughMessageId?: string | null;
+      /** The backlog was longer than one sync run; the rest is synced later. */
+      hasMore?: boolean;
     }>(`/api/sessions/${sessionId}/wiki-sync`, {
       method: 'POST',
       body: JSON.stringify(body ?? {}),

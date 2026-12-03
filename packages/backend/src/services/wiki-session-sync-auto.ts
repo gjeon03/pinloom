@@ -3,7 +3,8 @@
 // the CONVERSATIONS — capturing domain/product knowledge that never appears in
 // code. Same shape as wiki-auto: a single unref'd timer, single-flight, gated
 // off in tests, and every change lands as a REVIEWABLE proposal (the session
-// cursor only advances when the human accepts).
+// cursor advances when the human accepts, or when a clean run had nothing to
+// stage). A long backlog is ingested one budget-sized window per run.
 //
 // Conservative by construction:
 //   • per-project opt-out (`projects.wiki_auto`, shared with conventions)
@@ -18,7 +19,7 @@ import { nanoid } from 'nanoid';
 import { getDb } from '../db/connection.js';
 import { getUiConfig } from './ui-config.js';
 import { runSandboxedSync } from './wiki-sync.js';
-import { createProposal } from './wiki-proposals.js';
+import { advanceSyncedCursor, createProposal } from './wiki-proposals.js';
 
 const SWEEP_INTERVAL_MS = 10 * 60_000; // re-check the fleet every 10 min
 const IDLE_MS = 15 * 60_000; // skip sessions active in the last 15 min
@@ -33,8 +34,11 @@ export interface SessionSyncCandidate {
 /**
  * Run the sandboxed distill for one session and STAGE each change as a
  * reviewable proposal (identical to the manual `/wiki-sync` route). Shared by
- * that route and the auto-sweep. Returns a summary; the session cursor advances
- * only when the user accepts a proposal, never here.
+ * that route and the auto-sweep. Returns a summary. When changes are staged the
+ * session cursor advances only once the user accepts one. A clean run with
+ * nothing to stage advances it here, past the window it covered — otherwise
+ * the next run would re-read that same window forever. A failed run throws
+ * (runSandboxedSync) and leaves the cursor alone.
  */
 export async function stageSessionSync(
   sessionId: string,
@@ -45,14 +49,26 @@ export async function stageSessionSync(
   batchId: string | null;
   messageCount: number;
   syncedThroughMessageId: string | null;
+  hasMore: boolean;
 }> {
   const db = getDb();
-  const { changeset, syncedThroughMessageId, messageCount } = await runSandboxedSync({
-    sessionId,
-    model,
-  });
+  const { changeset, syncedThroughMessageId, messageCount, hasMore } =
+    await runSandboxedSync({ sessionId, model });
   if (changeset.length === 0) {
-    return { staged: 0, skipped: 0, batchId: null, messageCount, syncedThroughMessageId };
+    // While an earlier run's proposals still await review, the window belongs
+    // to that review: moving on here would let a later accept/reject act on a
+    // window this run already skipped.
+    if (syncedThroughMessageId && !hasPendingSyncProposal(db, sessionId)) {
+      advanceSyncedCursor(sessionId, syncedThroughMessageId, new Date().toISOString());
+    }
+    return {
+      staged: 0,
+      skipped: 0,
+      batchId: null,
+      messageCount,
+      syncedThroughMessageId,
+      hasMore,
+    };
   }
 
   const sessionTitle =
@@ -85,7 +101,16 @@ export async function stageSessionSync(
     });
     staged += 1;
   }
-  return { staged, skipped, batchId, messageCount, syncedThroughMessageId };
+  return { staged, skipped, batchId, messageCount, syncedThroughMessageId, hasMore };
+}
+
+// A pending sync proposal for the session means there's unreviewed output.
+// (LIKE on the JSON payload; the session id is a nanoid so it can't inject
+// wildcard chars.)
+function hasPendingSyncProposal(db: Database, sessionId: string): boolean {
+  return !!db
+    .prepare("SELECT 1 FROM wiki_proposals WHERE status = 'pending' AND payload LIKE ? LIMIT 1")
+    .get(`%"sessionId":"${sessionId}"%`);
 }
 
 /**
@@ -112,13 +137,6 @@ export function pickSessionSyncTarget(
     )
     .all() as { sessionId: string; latest: string | null; unsynced: number | null }[];
 
-  // A pending sync proposal for the session means there's unreviewed output —
-  // don't re-run the LLM until it's dealt with. (LIKE on the JSON payload; the
-  // session id is a nanoid so it can't inject wildcard chars.)
-  const pendingSync = db.prepare(
-    "SELECT 1 FROM wiki_proposals WHERE status = 'pending' AND payload LIKE ? LIMIT 1",
-  );
-
   let best: SessionSyncCandidate | null = null;
   for (const r of rows) {
     if (exclude.has(r.sessionId)) continue;
@@ -127,7 +145,8 @@ export function pickSessionSyncTarget(
     if (!r.latest) continue;
     const latestMs = new Date(r.latest).getTime();
     if (Number.isNaN(latestMs) || nowMs - latestMs < IDLE_MS) continue; // mid-conversation
-    if (pendingSync.get(`%"sessionId":"${r.sessionId}"%`)) continue; // unreviewed sync waiting
+    // Don't re-run the LLM until unreviewed sync output is dealt with.
+    if (hasPendingSyncProposal(db, r.sessionId)) continue;
     if (!best || unsynced > best.unsynced) best = { sessionId: r.sessionId, unsynced };
   }
   return best;

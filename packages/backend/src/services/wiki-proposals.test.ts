@@ -391,3 +391,72 @@ describe('sandboxed-sync accept hook (synced cursor advance)', () => {
     expect(listProposals('applied').some((x) => x.id === p.id)).toBe(true);
   });
 });
+
+describe('synced cursor: reject + edge cases', () => {
+  const syncProposal = (sid: string, through: string, rel: string) =>
+    createProposal(
+      {
+        kind: 'replace_page',
+        title: `Sync: My session → ${rel}`,
+        relPath: rel,
+        payload: { markdown: '# R\n', sessionId: sid, syncedThroughMessageId: through },
+      },
+      { root, now: NOW },
+    );
+
+  it('advances the cursor when a sync proposal is rejected (the window was reviewed)', async () => {
+    const sid = 'sess-reject';
+    seedSessionWithMessages({
+      sessionId: sid,
+      syncedTo: 'm1',
+      messages: [
+        ['m1', '2026-06-22T00:00:01.000Z'],
+        ['m2', '2026-06-22T00:00:02.000Z'],
+      ],
+    });
+    try {
+      const p = await syncProposal(sid, 'm2', 'rejected-note.md');
+      await rejectProposal(p.id, NOW);
+      expect(syncedCursor(sid)).toBe('m2');
+    } finally {
+      clearSeed(sid);
+    }
+  });
+
+  it('never moves back within a group of messages sharing a timestamp', async () => {
+    const sid = 'sess-tie';
+    const t = '2026-06-22T00:00:01.000Z';
+    seedSessionWithMessages({
+      sessionId: sid,
+      syncedTo: 't3',
+      messages: [
+        ['t1', t],
+        ['t2', t],
+        ['t3', t],
+      ],
+    });
+    try {
+      const p = await syncProposal(sid, 't1', 'tie.md');
+      await acceptProposal(p.id, { root, now: NOW });
+      expect(syncedCursor(sid)).toBe('t3');
+    } finally {
+      clearSeed(sid);
+    }
+  });
+
+  it('advances when the current cursor message was deleted (sync restarted from the top)', async () => {
+    const sid = 'sess-gone-cursor';
+    seedSessionWithMessages({
+      sessionId: sid,
+      syncedTo: 'deleted-msg',
+      messages: [['m1', '2026-06-22T00:00:01.000Z']],
+    });
+    try {
+      const p = await syncProposal(sid, 'm1', 'gone-cursor.md');
+      await acceptProposal(p.id, { root, now: NOW });
+      expect(syncedCursor(sid)).toBe('m1');
+    } finally {
+      clearSeed(sid);
+    }
+  });
+});

@@ -210,14 +210,19 @@ export async function getProposalDiff(
   };
 }
 
-// Advance a session's synced cursor to `newId` IFF that is not chronologically
-// behind the session's current cursor. Used by the sandboxed-sync accept path:
-// accepting a staged page change is what "consumes" the session's messages, so
-// the cursor only moves on accept (not when the sandbox runs). Safe against:
+// Advance a session's synced cursor to `newId` IFF that is not behind the
+// session's current cursor. A sync window is "consumed" once a human has
+// reviewed what it produced — accepting OR rejecting one of its proposals — or
+// when a clean sandbox run had nothing to stage (stageSessionSync). Without
+// that, a long backlog (synced one window at a time) would stall on its first
+// window. Messages are ordered by (created_at, rowid), matching the sync
+// loader. Safe against:
 //   - a deleted session row (no-op),
-//   - either message id no longer existing (skip — can't compare safely),
+//   - the target message no longer existing (skip),
 //   - a backwards move (NEVER move the cursor back).
-function advanceSyncedCursor(
+// If the CURRENT cursor message is gone, the loader already restarted from the
+// top of the session, so any target is ahead of it and the advance proceeds.
+export function advanceSyncedCursor(
   sessionId: string,
   newId: string,
   now: string,
@@ -228,21 +233,19 @@ function advanceSyncedCursor(
     .get(sessionId) as { last_synced_message_id: string | null } | undefined;
   if (!session) return; // session gone — nothing to advance
 
-  const newRow = db
-    .prepare('SELECT created_at FROM messages WHERE id = ?')
-    .get(newId) as { created_at: string } | undefined;
+  const position = db.prepare('SELECT created_at, rowid AS rid FROM messages WHERE id = ?');
+  const newRow = position.get(newId) as { created_at: string; rid: number } | undefined;
   if (!newRow) return; // target message no longer exists — skip safely
 
   const currentId = session.last_synced_message_id;
-  if (currentId) {
-    const curRow = db
-      .prepare('SELECT created_at FROM messages WHERE id = ?')
-      .get(currentId) as { created_at: string } | undefined;
-    // If the current cursor message is gone we can't compare — advancing could
-    // move backwards, so skip to stay safe.
-    if (!curRow) return;
-    // Never move the cursor backwards (or sideways onto an older message).
-    if (newRow.created_at < curRow.created_at) return;
+  const curRow = currentId
+    ? (position.get(currentId) as { created_at: string; rid: number } | undefined)
+    : undefined;
+  if (curRow) {
+    const behind =
+      newRow.created_at < curRow.created_at ||
+      (newRow.created_at === curRow.created_at && newRow.rid < curRow.rid);
+    if (behind) return;
   }
 
   db.prepare(
@@ -344,11 +347,28 @@ export function rejectProposal(id: string, now?: string): Promise<WikiProposal> 
     if (row.status !== 'pending') {
       throw new ProposalError(`proposal already ${row.status}`, 409);
     }
+    const at = now ?? new Date().toISOString();
     getDb()
       .prepare(
         "UPDATE wiki_proposals SET status = 'rejected', updated_at = ? WHERE id = ?",
       )
-      .run(now ?? new Date().toISOString(), id);
+      .run(at, id);
+    // A rejected sync proposal still means its window was reviewed — move the
+    // session past it, or the next sync would re-propose the same window.
+    try {
+      const payload = JSON.parse(row.payload) as Record<string, unknown>;
+      const { sessionId, syncedThroughMessageId } = payload;
+      if (
+        typeof sessionId === 'string' &&
+        sessionId &&
+        typeof syncedThroughMessageId === 'string' &&
+        syncedThroughMessageId
+      ) {
+        advanceSyncedCursor(sessionId, syncedThroughMessageId, at);
+      }
+    } catch {
+      // Never fail the reject over cursor bookkeeping.
+    }
     return toProposal(getRow(id)!);
   });
 }

@@ -754,10 +754,17 @@ export async function sessionRoutes(
     Body: { model?: string };
   }>('/api/sessions/:sessionId/wiki-sync', async (req, reply) => {
     const { sessionId } = req.params;
+    // A reply being streamed sits in the DB as an empty row until it finishes;
+    // syncing now could move the session's cursor past it for good.
+    if (isAiRunning(sessionId)) {
+      reply.code(409);
+      return { error: 'The session is still responding — sync once the reply finishes.' };
+    }
     try {
       // Distill the session in a sandbox and stage each change as a reviewable
-      // proposal (shared with the auto-sweep). No wiki bytes touched + the
-      // session cursor stays put until the user accepts a proposal.
+      // proposal (shared with the auto-sweep). No wiki bytes touched; the
+      // session cursor moves once a proposal is reviewed, or right away when
+      // the run found nothing to stage.
       return await stageSessionSync(sessionId, req.body?.model);
     } catch (err) {
       reply.code(500);
