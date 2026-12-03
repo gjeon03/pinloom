@@ -36,6 +36,14 @@ describe('sandboxToolGuard (containment)', () => {
     expect(sandboxToolGuard(TMP, 'Glob', { pattern: '**' }).behavior).toBe('allow'); // cwd
     expect(sandboxToolGuard(TMP, 'Read', { file_path: 'pages/a.md' }).behavior).toBe('allow');
   });
+  it('DENIES glob patterns that reach outside the sandbox', () => {
+    expect(sandboxToolGuard(TMP, 'Glob', { pattern: '/Users/me/.ssh/*' }).behavior).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'Glob', { pattern: '../../**/*.md' }).behavior).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'Glob', { pattern: '~/**' }).behavior).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'Grep', { pattern: 'x', glob: '../*' }).behavior).toBe('deny');
+    expect(sandboxToolGuard(TMP, 'Glob', { pattern: 'pages/**/*.md' }).behavior).toBe('allow');
+    expect(sandboxToolGuard(TMP, 'Grep', { pattern: 'x', glob: '*.md' }).behavior).toBe('allow');
+  });
   it('DENIES every tool outside the sandbox set', () => {
     expect(sandboxToolGuard(TMP, 'Bash', { command: 'ls' }).behavior).toBe('deny');
     expect(sandboxToolGuard(TMP, 'WebFetch', { url: 'https://x' }).behavior).toBe('deny');

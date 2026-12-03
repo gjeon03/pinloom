@@ -1067,6 +1067,17 @@ export function sandboxToolGuard(
   if (!Object.hasOwn(SANDBOX_TOOL_PATH_KEY, toolName)) {
     return { behavior: 'deny', message: `Refused: ${toolName} is not available in the wiki sandbox.` };
   }
+  // A glob can point outside the search root on its own (absolute, ~, ..).
+  const glob = toolName === 'Glob' ? input.pattern : toolName === 'Grep' ? input.glob : undefined;
+  if (
+    typeof glob === 'string' &&
+    (path.isAbsolute(glob) || glob.startsWith('~') || glob.split(/[\\/]/).includes('..'))
+  ) {
+    return {
+      behavior: 'deny',
+      message: `Refused: ${toolName} pattern must stay inside the wiki sandbox (relative, no "..").`,
+    };
+  }
   const target = input[SANDBOX_TOOL_PATH_KEY[toolName as keyof typeof SANDBOX_TOOL_PATH_KEY]];
   if (target === undefined) return { behavior: 'allow', updatedInput: input }; // defaults to cwd
   if (typeof target !== 'string') {
