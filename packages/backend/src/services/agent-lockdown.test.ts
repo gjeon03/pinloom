@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  INTERNAL_PATH_DENY_RULES,
   backgroundAgentEnv,
   lockedDownOptions,
   resolvedToolGuard,
@@ -46,6 +47,16 @@ describe('scopedToolGuard', () => {
     expect(scopedToolGuard(READ_ONLY, 'Glob', { pattern: '/etc/*' }).behavior).toBe('deny');
     expect(scopedToolGuard(READ_ONLY, 'Grep', { pattern: 'x', glob: '~/.aws/*' }).behavior).toBe('deny');
     expect(scopedToolGuard(READ_ONLY, 'Read', { file_path: 42 }).behavior).toBe('deny');
+  });
+
+  it('expands a leading ~ the way the CLI does (Glob/Grep paths)', () => {
+    // Without expansion `~/.aws` resolves to <root>/~/.aws and looks inside.
+    for (const p of ['~', '~/.aws/credentials', '~/']) {
+      expect(scopedToolGuard(READ_ONLY, 'Grep', { pattern: '.', path: p }).behavior).toBe('deny');
+      expect(scopedToolGuard(READ_ONLY, 'Glob', { pattern: '*', path: p }).behavior).toBe('deny');
+    }
+    // Only a leading "~" or "~/" means home, as in the CLI.
+    expect(scopedToolGuard(READ_ONLY, 'Read', { file_path: 'src/~backup.ts' }).behavior).toBe('allow');
   });
 });
 
@@ -109,6 +120,7 @@ describe('lockedDownOptions', () => {
     expect(o.mcpServers).toEqual({});
     expect(o.strictMcpConfig).toBe(true);
     expect(o.persistSession).toBe(false);
+    expect(o.disallowedTools).toEqual(INTERNAL_PATH_DENY_RULES);
     const d = await o.canUseTool!('Bash', { command: 'ls' }, {
       signal: new AbortController().signal,
     } as Parameters<NonNullable<typeof o.canUseTool>>[2]);
@@ -125,6 +137,15 @@ describe('lockedDownOptions', () => {
     expect((await o.canUseTool!('Read', { file_path: 'a.ts' }, ctx)).behavior).toBe('allow');
   });
 
+  it("denies the CLI's auto-allowed internal paths for reads and writes", () => {
+    // The CLI allows these before asking canUseTool; only deny rules stop it.
+    for (const p of ['~/.claude/**', '//tmp/claude-*/**', '//private/tmp/claude-*/**']) {
+      expect(INTERNAL_PATH_DENY_RULES).toContain(`Read(${p})`);
+      expect(INTERNAL_PATH_DENY_RULES).toContain(`Edit(${p})`);
+    }
+    expect(lockedDownOptions(READ_ONLY).disallowedTools).toEqual(INTERNAL_PATH_DENY_RULES);
+  });
+
   it('keeps the parent env and turns off session titling', () => {
     const env = backgroundAgentEnv();
     expect(env.PATH).toBe(process.env.PATH);
@@ -132,38 +153,66 @@ describe('lockedDownOptions', () => {
   });
 });
 
-// Regression guard: every background agent goes through lockedDownOptions.
-// The interactive chat adapter (agents/) runs the user's own sessions and is
-// out of scope.
+// Regression guard: every background agent goes through lockedDownOptions,
+// and nothing in its options can override the lockdown. Checked per query()
+// call, on the options object literal itself. The interactive chat adapter
+// (services/agents/) runs the user's own sessions and is out of scope.
+const LOCKDOWN_KEYS =
+  /\b(tools|allowedTools|disallowedTools|permissionMode|canUseTool|settingSources|mcpServers|strictMcpConfig|persistSession|env|pathToClaudeCodeExecutable|executable|extraArgs|settings|additionalDirectories)\s*:|bypassPermissions|allowDangerouslySkipPermissions/;
+
+// Text from `open` (an opening bracket at `from`) to its matching close.
+function balanced(src: string, from: number): string {
+  const open = src[from];
+  const close = open === '{' ? '}' : ')';
+  let depth = 0;
+  for (let i = from; i < src.length; i++) {
+    if (src[i] === open) depth++;
+    else if (src[i] === close && --depth === 0) return src.slice(from, i + 1);
+  }
+  throw new Error(`unbalanced ${open} at ${from}`);
+}
+
 describe('background agent call sites', () => {
-  const servicesDir = path.dirname(fileURLToPath(import.meta.url));
+  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const sources = (dir: string): string[] =>
     readdirSync(dir).flatMap((name) => {
       const full = path.join(dir, name);
-      if (statSync(full).isDirectory()) return name === 'agents' ? [] : sources(full);
+      if (statSync(full).isDirectory()) {
+        return full === path.join(srcDir, 'services', 'agents') ? [] : sources(full);
+      }
       return name.endsWith('.ts') && !name.endsWith('.test.ts') ? [full] : [];
     });
-  const callers = sources(servicesDir).filter((f) => /\bquery\(\{/.test(readFileSync(f, 'utf8')));
+  const sdkUsers = sources(srcDir).filter((f) =>
+    readFileSync(f, 'utf8').includes('@anthropic-ai/claude-agent-sdk'),
+  );
+  const rel = (f: string) => path.relative(srcDir, f);
 
   it('finds the known background agents', () => {
-    const names = callers.map((f) => path.relative(servicesDir, f)).sort();
-    expect(names).toEqual([
-      'recap.ts',
-      'session-handover.ts',
-      'timeline/distill.ts',
-      'wiki-analyzer.ts',
-      'wiki-gardener.ts',
-      'wiki-sync.ts',
+    const callers = sdkUsers.filter((f) => /\bquery\(/.test(readFileSync(f, 'utf8')));
+    expect(callers.map(rel).sort()).toEqual([
+      'services/recap.ts',
+      'services/session-handover.ts',
+      'services/timeline/distill.ts',
+      'services/wiki-analyzer.ts',
+      'services/wiki-gardener.ts',
+      'services/wiki-sync.ts',
     ]);
   });
 
-  it.each(callers.map((f) => [path.relative(servicesDir, f), f]))(
-    '%s is locked down',
-    (_name, file) => {
-      const src = readFileSync(file, 'utf8');
-      expect(src).toContain('...lockedDownOptions(');
-      expect(src).not.toMatch(/permissionMode:\s*'bypassPermissions'/);
-      expect(src).not.toMatch(/allowedTools:/);
-    },
-  );
+  it.each(sdkUsers.map((f) => [rel(f), f]))('%s locks down every query() call', (_name, file) => {
+    const src = readFileSync(file, 'utf8');
+    // Only the plain named import, so every call is spelled `query(`.
+    expect(src).not.toMatch(/\bquery\s+as\b|import\s+\*\s+as\b|unstable_v2/);
+    const calls = [...src.matchAll(/\bquery\(/g)];
+    for (const call of calls) {
+      const args = balanced(src, call.index! + 'query'.length);
+      const optsAt = args.search(/\boptions:\s*\{/);
+      expect(optsAt, 'options must be an inline object literal').toBeGreaterThan(-1);
+      const opts = balanced(args, args.indexOf('{', optsAt));
+      const spreads = [...opts.matchAll(/\.\.\.lockedDownOptions\(/g)];
+      expect(spreads).toHaveLength(1);
+      const spreadCall = balanced(opts, spreads[0].index! + '...lockedDownOptions'.length);
+      expect(opts.replace(spreadCall, '()')).not.toMatch(LOCKDOWN_KEYS);
+    }
+  });
 });

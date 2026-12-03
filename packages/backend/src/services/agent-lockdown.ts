@@ -9,6 +9,7 @@
 // approves without restricting. That combination once gave every background
 // agent Bash, WebFetch and all of the user's MCP tools.
 import { lstat, realpath } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type { Options, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 
@@ -67,13 +68,21 @@ export function scopedToolGuard(
   if (typeof target !== 'string') {
     return { behavior: 'deny', message: `Refused: ${toolName} needs a path inside ${label}.` };
   }
-  const inside = scope.roots.some((root) => isInside(root, path.resolve(root, target)));
+  const inside = scope.roots.some((root) => isInside(root, path.resolve(root, expandHome(target))));
   return inside
     ? { behavior: 'allow', updatedInput: input }
     : {
         behavior: 'deny',
         message: `Refused: ${toolName} outside ${label}.${scope.hint ? ` ${scope.hint}` : ''}`,
       };
+}
+
+// The CLI expands a leading ~ in Glob/Grep paths before using them (Read,
+// Edit and Write get file_path made absolute before canUseTool), so the guard
+// must too — otherwise `~/.aws` resolves to <root>/~/.aws and passes.
+function expandHome(p: string): string {
+  if (p === '~') return os.homedir();
+  return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
 }
 
 function isInside(root: string, target: string): boolean {
@@ -119,7 +128,7 @@ export async function resolvedToolGuard(
   const target = input[TOOL_PATH_KEY[toolName as ScopedTool]];
   if (typeof target !== 'string') return lexical; // no path: defaults to cwd
   const [real, realRoots] = await Promise.all([
-    realTarget(path.resolve(scope.roots[0], target)),
+    realTarget(path.resolve(scope.roots[0], expandHome(target))),
     Promise.all(scope.roots.map((r) => realpath(r).catch(() => r))),
   ]);
   return real !== null && realRoots.some((root) => isInside(root, real))
@@ -147,9 +156,22 @@ export function backgroundAgentEnv(): Record<string, string | undefined> {
   return { ...process.env, CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1' };
 }
 
+// The CLI auto-allows its own internal paths without ever asking canUseTool:
+// reads under ~/.claude (the cwd's transcripts and auto-memory, tasks, teams,
+// agent-memory) and /tmp/claude-<uid>/<cwd slug>, and writes under
+// ~/.claude/agent-memory. Deny rules are checked before that auto-allow, so
+// they are the only thing that keeps those paths out of reach. Read rules also
+// cover Glob/Grep; Edit rules also cover Write.
+const INTERNAL_PATHS = ['~/.claude/**', '//tmp/claude-*/**', '//private/tmp/claude-*/**'];
+export const INTERNAL_PATH_DENY_RULES: readonly string[] = INTERNAL_PATHS.flatMap((p) => [
+  `Read(${p})`,
+  `Edit(${p})`,
+]);
+
 export type LockedDownOptions = Pick<
   Options,
   | 'tools'
+  | 'disallowedTools'
   | 'permissionMode'
   | 'canUseTool'
   | 'settingSources'
@@ -163,12 +185,14 @@ export type LockedDownOptions = Pick<
  * Spread into a background agent's query options. With no scope the agent gets
  * no tools at all (pure text generation); with one it gets exactly
  * `scope.tools`, guarded to `scope.roots`. Either way it loads none of the
- * user's settings, hooks or MCP servers, leaves no transcript behind, and every
- * call the CLI doesn't auto-allow is decided by the guard.
+ * user's settings, hooks or MCP servers, leaves no transcript behind, can't
+ * reach the CLI's internal paths, and every call the CLI doesn't auto-allow is
+ * decided by the guard.
  */
 export function lockedDownOptions(scope?: ToolScope): LockedDownOptions {
   return {
     tools: scope ? [...scope.tools] : [],
+    disallowedTools: [...INTERNAL_PATH_DENY_RULES],
     permissionMode: 'default',
     canUseTool: async (toolName, input): Promise<PermissionResult> =>
       scope
