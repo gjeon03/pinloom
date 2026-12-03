@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { resolveAnalysisCwd } from './wiki-analyzer.js';
+import { describeLayout, resolveAnalysisCwd } from './wiki-analyzer.js';
 
 // Verifies the #C fix: conventions analysis reads the DEFAULT branch, not the
 // currently checked-out (possibly unmerged) feature branch.
@@ -49,5 +49,38 @@ describe('resolveAnalysisCwd', () => {
 
     await r.cleanup();
     expect(existsSync(r.cwd)).toBe(false); // worktree removed
+  });
+});
+
+describe('describeLayout', () => {
+  it('lists two levels, skips dependencies, never follows symlinks', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'pinloom-layout-'));
+    cleanups.push(dir);
+    mkdirSync(path.join(dir, 'src', 'components'), { recursive: true });
+    mkdirSync(path.join(dir, 'src', 'components', 'deep'));
+    mkdirSync(path.join(dir, 'node_modules', 'react'), { recursive: true });
+    writeFileSync(path.join(dir, 'package.json'), '{}');
+    writeFileSync(path.join(dir, 'src', 'main.ts'), '');
+    writeFileSync(path.join(dir, 'src', 'util.ts'), '');
+    symlinkSync(tmpdir(), path.join(dir, 'outside'));
+    expect(await describeLayout(dir)).toBe(
+      [
+        'node_modules/ (skipped)',
+        'outside (symlink)',
+        'package.json',
+        'src/',
+        '  components/',
+        '  (2 files)',
+      ].join('\n'),
+    );
+  });
+
+  it('truncates a huge tree', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'pinloom-layout-'));
+    cleanups.push(dir);
+    for (let i = 0; i < 250; i++) writeFileSync(path.join(dir, `f${String(i).padStart(3, '0')}.ts`), '');
+    const lines = (await describeLayout(dir)).split('\n');
+    expect(lines).toHaveLength(201);
+    expect(lines.at(-1)).toBe('… (truncated)');
   });
 });
