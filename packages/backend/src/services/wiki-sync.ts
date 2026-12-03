@@ -4,6 +4,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
@@ -12,8 +13,9 @@ import {
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query, type SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { getDb } from '../db/connection.js';
+import { parseFrontmatter } from './wiki-reader.js';
 
 const WIKI_ROOT = path.join(os.homedir(), '.pinloom', 'wiki');
 const PAGES_DIR = path.join(WIKI_ROOT, 'pages');
@@ -66,7 +68,7 @@ export function getWikiRoot(): string {
   return WIKI_ROOT;
 }
 
-interface SyncMessageRow {
+export interface SyncMessageRow {
   id: string;
   role: string;
   content: string;
@@ -74,7 +76,7 @@ interface SyncMessageRow {
   created_at: string;
 }
 
-interface FilteredMessage {
+export interface FilteredMessage {
   role: 'user' | 'assistant';
   content: string;
 }
@@ -170,38 +172,32 @@ function loadMessagesSinceSync(
   lastSyncedMessageId: string | null,
 ): { messages: SyncMessageRow[]; lastMessageId: string | null } {
   const db = getDb();
+  // Order and resume by (created_at, rowid): a sync window can now end mid-
+  // backlog, so the cursor must split messages that share a timestamp exactly
+  // instead of skipping the rest of the tie group.
+  const cutoff = lastSyncedMessageId
+    ? (db
+        .prepare('SELECT created_at, rowid AS rid FROM messages WHERE id = ?')
+        .get(lastSyncedMessageId) as { created_at: string; rid: number } | undefined)
+    : undefined;
   let rows: SyncMessageRow[];
-  if (lastSyncedMessageId) {
-    const cutoff = db
-      .prepare('SELECT created_at FROM messages WHERE id = ?')
-      .get(lastSyncedMessageId) as { created_at: string } | undefined;
-    if (!cutoff) {
-      rows = db
-        .prepare(
-          `SELECT id, role, content, tool_use, created_at
-           FROM messages
-           WHERE session_id = ? AND source_message_id IS NULL
-           ORDER BY created_at ASC`,
-        )
-        .all(sessionId) as SyncMessageRow[];
-    } else {
-      rows = db
-        .prepare(
-          `SELECT id, role, content, tool_use, created_at
-           FROM messages
-           WHERE session_id = ? AND source_message_id IS NULL
-                 AND created_at > ?
-           ORDER BY created_at ASC`,
-        )
-        .all(sessionId, cutoff.created_at) as SyncMessageRow[];
-    }
+  if (cutoff) {
+    rows = db
+      .prepare(
+        `SELECT id, role, content, tool_use, created_at
+         FROM messages
+         WHERE session_id = ? AND source_message_id IS NULL
+               AND (created_at > ? OR (created_at = ? AND rowid > ?))
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(sessionId, cutoff.created_at, cutoff.created_at, cutoff.rid) as SyncMessageRow[];
   } else {
     rows = db
       .prepare(
         `SELECT id, role, content, tool_use, created_at
          FROM messages
          WHERE session_id = ? AND source_message_id IS NULL
-         ORDER BY created_at ASC`,
+         ORDER BY created_at ASC, rowid ASC`,
       )
       .all(sessionId) as SyncMessageRow[];
   }
@@ -269,10 +265,10 @@ summary: "<one-line description>"
 
 ## Index
 
-\`index.md\` is auto-maintained by the sync agent inside the
+\`index.md\` is regenerated automatically from page frontmatter inside the
 ${AUTO_SECTION_OPEN} ... ${AUTO_SECTION_CLOSE} block. Pages are grouped
 into sections by their primary \`topic\`. Anything outside the markers
-is user-owned and preserved across runs.
+is user-owned and preserved.
 
 ## Auto vs manual content within pages
 
@@ -500,7 +496,10 @@ function buildProjectScopes(
   }));
 }
 
-function buildSyncSystemPrompt(scopes: ProjectScope[]): string {
+function buildSyncSystemPrompt(
+  scopes: ProjectScope[],
+  opts: { sandbox?: boolean } = {},
+): string {
   const active = scopes.find((s) => s.isActive);
   if (!active) throw new Error('no active project scope');
   const others = scopes.filter((s) => !s.isActive);
@@ -512,15 +511,22 @@ function buildSyncSystemPrompt(scopes: ProjectScope[]): string {
     })
     .join('\n');
 
-  return `You maintain the user's personal knowledge wiki at \`~/.pinloom/wiki/\`.
+  // The sandboxed run must not learn the real wiki's location — its changes
+  // only reach the wiki through the user's review.
+  const where = opts.sandbox
+    ? '. Your working directory is a copy of it; the user reviews your changes before they are applied.'
+    : ' at `~/.pinloom/wiki/`.';
+
+  return `You maintain the user's personal knowledge wiki${where}
 
 ## Layout
 
 - \`pages/\` — flat directory of every page. Each page has YAML
   frontmatter declaring scope.
-- \`index.md\` — auto-maintained list of every page, grouped by topic.
-- \`_schema.md\` — user-editable conventions; read it once at the
-  start of your run.
+- \`index.md\` — list of every page, grouped by topic. Regenerated
+  automatically from page frontmatter; never edit it.
+- \`_schema.md\` — user-editable conventions; its contents are included
+  in the prompt.
 
 ## Active session
 
@@ -536,9 +542,11 @@ sessions regardless of project."
 
 ## Your job
 
-1. Read \`_schema.md\` once for conventions.
-2. Read \`index.md\` to see what pages already exist.
-3. For each insight extracted from the conversation snippet below:
+1. The prompt includes \`_schema.md\` and a catalog of existing pages
+   (path, \`applies_to\`, topics, summary). Page bodies are NOT included:
+   Read a page before updating it, and Grep \`pages/\` for related content
+   before creating a new page.
+2. For each insight extracted from the conversation snippet below:
    a. **Decide scope** — which projects does this apply to?
       - Specific to active project → \`applies_to: [${active.slug}]\`
       - Specific to another listed project → \`applies_to: [<thatSlug>]\`
@@ -548,8 +556,8 @@ sessions regardless of project."
       another project when the conversation explicitly discussed that
       project's repo or rules.
    b. **Decide topic tags** — free-form, kebab-friendly. Reuse tags
-      already in use across existing pages when applicable. Look at
-      existing frontmatter before inventing a new tag.
+      already in use across existing pages when applicable (the catalog
+      lists them) before inventing a new tag.
    c. **Pick filename** —
       - Project-specific: suffix with project slug
         (e.g. \`git-conventions-${active.slug}.md\`)
@@ -560,14 +568,10 @@ sessions regardless of project."
       \`related\` to other pages explicitly connected to this one.
       Provide a 1-line \`summary\`.
 
-4. After all page writes, update \`index.md\`:
-   - **Only inside** the ${AUTO_SECTION_OPEN} ... ${AUTO_SECTION_CLOSE}
-     markers. Anything outside is user-owned.
-   - List every page in \`pages/\` (or its promoted directory entry).
-   - Group pages into sections by their primary \`topic\`. Use H2 (\`##\`)
-     headings for groups; "Misc" for pages without topic tags.
-   - Each entry format:
-     \`- [<filename>](./pages/<filename>) \\\`[applies_to]\\\` \\\`topic1, topic2\\\` — summary\`
+3. Do NOT edit \`index.md\` — it is regenerated from page frontmatter
+   when your changes are accepted. This overrides anything \`_schema.md\`
+   says about maintaining the index.
+4. Never edit \`conventions-*.md\` pages — they are maintained separately.
 
 ## What to capture
 
@@ -838,6 +842,192 @@ async function runWikiSyncInner(args: {
 
 const SANDBOX_TIMEOUT_MS = 8 * 60_000; // abort a hung sandbox distill after 8 min
 
+// ─── Prompt budgets ───
+//
+// The whole sync prompt must fit the model's context window with room left for
+// the pages the agent Reads and for its own output. It used to inline every
+// wiki page body plus every unsynced message; once the wiki passed ~1M chars
+// every run failed with "Prompt is too long". Now the wiki goes in as a
+// metadata catalog and the conversation as an oldest-first window.
+const CATALOG_TOKEN_BUDGET = 20_000;
+const TRANSCRIPT_TOKEN_BUDGET = 60_000;
+const SCHEMA_MAX_CHARS = 8_000;
+const CATALOG_SUMMARY_MAX_CHARS = 160;
+const ROW_OVERHEAD_TOKENS = 8; // "### User" header + separator per message
+const TRUNCATED_NOTE = '\n\n[… message truncated]';
+
+// Any non-ASCII UTF-16 unit (Hangul, CJK, emoji, box drawing, arrows, …) ≈ 1
+// token; ASCII ≈ 1 token per 3.5 chars. Deliberately pessimistic — budgets only
+// need an upper bound, not a tokenizer.
+const WIDE_CHAR_MIN = 0x80;
+const NARROW_CHARS_PER_TOKEN = 3.5;
+
+export function estimateTokens(text: string): number {
+  let wide = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) >= WIDE_CHAR_MIN) wide++;
+  }
+  return wide + Math.ceil((text.length - wide) / NARROW_CHARS_PER_TOKEN);
+}
+
+function clipToTokens(text: string, budget: number): string {
+  let wide = 0;
+  let narrow = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) >= WIDE_CHAR_MIN) wide++;
+    else narrow++;
+    if (wide + Math.ceil(narrow / NARROW_CHARS_PER_TOKEN) > budget) {
+      // Don't leave half a surrogate pair at the cut.
+      const prev = text.charCodeAt(i - 1);
+      return text.slice(0, prev >= 0xd800 && prev <= 0xdbff ? i - 1 : i);
+    }
+  }
+  return text;
+}
+
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/**
+ * The wiki as the sync agent sees it up front: `_schema.md` plus one metadata
+ * line per page — never page bodies (the agent Reads what it needs). Pages for
+ * the active project or `global` come first; past the token budget the rest
+ * are counted, not listed. `conventions-*.md` is left out: the conventions
+ * auto-wiki owns it and computeChangeset drops edits to it anyway.
+ */
+export function buildWikiCatalog(args: {
+  schema: string | null;
+  pages: Map<string, string>;
+  activeSlug: string;
+  tokenBudget?: number;
+}): string {
+  const budget = args.tokenBudget ?? CATALOG_TOKEN_BUDGET;
+
+  const entries = [...args.pages]
+    .filter(([rel]) => !CONVENTIONS_PAGE_RE.test(rel))
+    .map(([rel, body]) => {
+      const { meta, rest } = parseFrontmatter(body);
+      const appliesTo = meta.appliesTo.length > 0 ? meta.appliesTo : ['global'];
+      const summary = oneLine(
+        meta.summary || extractFirstNonHeadingLine(rest),
+        CATALOG_SUMMARY_MAX_CHARS,
+      );
+      const topics = meta.topic.length > 0 ? ` (${meta.topic.join(', ')})` : '';
+      return {
+        rel,
+        relevant: appliesTo.includes(args.activeSlug) || appliesTo.includes('global'),
+        line: `- \`pages/${rel}\` [${appliesTo.join(', ')}]${topics}${summary ? ` — ${summary}` : ''}`,
+      };
+    })
+    .sort((a, b) =>
+      a.relevant === b.relevant ? a.rel.localeCompare(b.rel) : a.relevant ? -1 : 1,
+    );
+
+  const sections: string[] = [];
+  if (args.schema) {
+    const schema =
+      args.schema.length > SCHEMA_MAX_CHARS
+        ? `${args.schema.slice(0, SCHEMA_MAX_CHARS)}\n\n[… truncated — Read _schema.md for the rest]`
+        : args.schema;
+    sections.push(`## _schema.md\n\n${schema.trim()}`);
+  }
+  sections.push(
+    `## Existing pages (${entries.length})\n\nPage bodies are not included. \`conventions-*.md\` pages are maintained separately and not listed.`,
+  );
+  const head = sections.join('\n\n');
+
+  const omittedNote = (n: number) =>
+    `_(… ${n} more pages not listed — find them with Glob/Grep on \`pages/\`.)_`;
+  // Reserve room for the note at its widest so the result never overshoots.
+  let used = estimateTokens(head) + 2 + estimateTokens(omittedNote(entries.length)) + 2;
+  const lines: string[] = [];
+  for (const e of entries) {
+    const cost = estimateTokens(e.line) + 1;
+    if (used + cost > budget) break;
+    lines.push(e.line);
+    used += cost;
+  }
+
+  const omitted = entries.length - lines.length;
+  const list = entries.length === 0 ? '_(no pages yet)_' : lines.join('\n');
+  return [head, list, ...(omitted > 0 ? [omittedNote(omitted)] : [])].join('\n\n');
+}
+
+export interface TranscriptWindow {
+  /** Conversation messages to ingest (tool calls folded into the assistant turn). */
+  messages: FilteredMessage[];
+  /** The last raw message the window covers — where the cursor moves on success. */
+  throughMessageId: string | null;
+  /** Raw rows covered (including tool / system rows). */
+  rowCount: number;
+  /** Rows remain after this window; a later run picks them up. */
+  hasMore: boolean;
+}
+
+function rowTokenCost(row: SyncMessageRow): number {
+  if (row.role === 'tool') {
+    const summary = summarizeToolMessage(row);
+    return summary ? estimateTokens(summary) + 1 : 0;
+  }
+  if (row.role !== 'user' && row.role !== 'assistant') return 0;
+  const content = compressCodeBlocks(row.content).trim();
+  return content ? estimateTokens(content) + ROW_OVERHEAD_TOKENS : 0;
+}
+
+/**
+ * The oldest slice of the unsynced backlog that fits the token budget. The
+ * first row is always taken (a single message larger than the budget is
+ * clipped) so every run makes progress; the cursor then advances only as far
+ * as this window, and the next run continues from there.
+ */
+export function buildTranscriptWindow(
+  rows: SyncMessageRow[],
+  tokenBudget: number = TRANSCRIPT_TOKEN_BUDGET,
+): TranscriptWindow {
+  let used = 0;
+  let take = 0;
+  for (const row of rows) {
+    const cost = rowTokenCost(row);
+    if (take > 0 && used + cost > tokenBudget) break;
+    used += cost;
+    take++;
+  }
+  const window = rows.slice(0, take);
+  const clipBudget = tokenBudget - estimateTokens(TRUNCATED_NOTE);
+  const messages = filterMessages(window).map((m) =>
+    estimateTokens(m.content) > tokenBudget
+      ? { ...m, content: clipToTokens(m.content, clipBudget) + TRUNCATED_NOTE }
+      : m,
+  );
+  return {
+    messages,
+    throughMessageId: window.length > 0 ? window[window.length - 1].id : null,
+    rowCount: take,
+    hasMore: take < rows.length,
+  };
+}
+
+/**
+ * Why a sandbox run failed, or null if it finished cleanly. API failures such
+ * as "Prompt is too long" or "Not logged in" arrive as a result message, not a
+ * thrown error — unchecked, they read as "nothing new to sync".
+ */
+export function syncRunError(
+  result: SDKResultMessage | null,
+  aborted: boolean,
+): string | null {
+  if (aborted) return `timed out after ${Math.round(SANDBOX_TIMEOUT_MS / 60_000)} min`;
+  if (!result) return 'agent exited without a result';
+  if (result.subtype !== 'success') {
+    const errors = (result.errors ?? []).filter(Boolean);
+    return errors.length > 0 ? `${result.subtype}: ${errors.join('; ')}` : result.subtype;
+  }
+  if (result.is_error) return result.result?.trim() || 'agent reported an error';
+  return null;
+}
+
 export interface PageChange {
   relPath: string;
   before: string | null;
@@ -845,30 +1035,64 @@ export interface PageChange {
   op: 'replace' | 'archive';
 }
 
-// HARD sandbox containment (exported for tests). The sync agent runs
-// bypassPermissions with a system prompt that still names the real wiki root
-// (`~/.pinloom/wiki/`), so without this an absolute-path Write/Edit would escape
-// the sandbox tempdir and mutate the LIVE wiki — silently defeating the whole
-// preview gate. Deny any file mutation resolving outside tmpRoot; reads
-// (Read/Glob/Grep) are unrestricted.
-export function sandboxWriteGuard(
-  tmpRoot: string,
+// The only tools the sync agent gets, and the input key holding each one's path.
+const SANDBOX_TOOL_PATH_KEY = {
+  Read: 'file_path',
+  Edit: 'file_path',
+  Write: 'file_path',
+  Glob: 'path',
+  Grep: 'path',
+} as const;
+export const SANDBOX_TOOLS = Object.keys(SANDBOX_TOOL_PATH_KEY);
+
+export type SandboxDecision =
+  | { behavior: 'allow'; updatedInput: Record<string, unknown> }
+  | { behavior: 'deny'; message: string };
+
+// HARD sandbox containment (exported for tests), run as the agent's
+// `canUseTool`. Only the SANDBOX_TOOLS are allowed, and only on paths inside the
+// sandbox — reads included, so injected text in a transcript can't pull other
+// files into a proposal. `roots` lists every spelling of the sandbox dir: on
+// macOS the tempdir is reachable as both /var/... and /private/var/..., and the
+// agent sees the latter.
+//
+// This only works because runSandboxedSync does NOT use bypassPermissions or
+// list Write/Edit in allowedTools: either one auto-approves the call before
+// canUseTool is ever asked.
+export function sandboxToolGuard(
+  roots: string | readonly string[],
   toolName: string,
   input: Record<string, unknown>,
-): { behavior: 'allow' } | { behavior: 'deny'; message: string } {
-  if (toolName === 'Write' || toolName === 'Edit' || toolName === 'NotebookEdit') {
-    const fp = (input.file_path ?? input.path ?? input.notebook_path) as unknown;
-    if (typeof fp === 'string') {
-      const rel = path.relative(tmpRoot, path.resolve(tmpRoot, fp));
-      if (rel.startsWith('..') || path.isAbsolute(rel)) {
-        return {
-          behavior: 'deny',
-          message: `Refused: ${toolName} outside the wiki sandbox. Write only to relative paths under pages/ in your working directory.`,
-        };
-      }
-    }
+): SandboxDecision {
+  if (!Object.hasOwn(SANDBOX_TOOL_PATH_KEY, toolName)) {
+    return { behavior: 'deny', message: `Refused: ${toolName} is not available in the wiki sandbox.` };
   }
-  return { behavior: 'allow' };
+  // A glob can point outside the search root on its own (absolute, ~, ..).
+  const glob = toolName === 'Glob' ? input.pattern : toolName === 'Grep' ? input.glob : undefined;
+  if (
+    typeof glob === 'string' &&
+    (path.isAbsolute(glob) || glob.startsWith('~') || glob.split(/[\\/]/).includes('..'))
+  ) {
+    return {
+      behavior: 'deny',
+      message: `Refused: ${toolName} pattern must stay inside the wiki sandbox (relative, no "..").`,
+    };
+  }
+  const target = input[SANDBOX_TOOL_PATH_KEY[toolName as keyof typeof SANDBOX_TOOL_PATH_KEY]];
+  if (target === undefined) return { behavior: 'allow', updatedInput: input }; // defaults to cwd
+  if (typeof target !== 'string') {
+    return { behavior: 'deny', message: `Refused: ${toolName} needs a path inside the wiki sandbox.` };
+  }
+  const inside = (Array.isArray(roots) ? roots : [roots as string]).some((root) => {
+    const rel = path.relative(root, path.resolve(root, target));
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+  return inside
+    ? { behavior: 'allow', updatedInput: input }
+    : {
+        behavior: 'deny',
+        message: `Refused: ${toolName} outside the wiki sandbox. Use only files under pages/ in your working directory.`,
+      };
 }
 
 const CONVENTIONS_PAGE_RE = /^conventions-.*\.md$/;
@@ -965,28 +1189,6 @@ async function copyPagesInto(
   return baseline;
 }
 
-// Build a ROOT-RELATIVE wiki snapshot from a sandbox dir (mirrors
-// readWikiSnapshot but with `### pages/<rel>` / `### index.md` / `### _schema.md`
-// headers — no absolute `~/.pinloom/wiki/` prefix, since the agent's cwd is the
-// sandbox root).
-async function readSandboxSnapshot(tmpRoot: string): Promise<string> {
-  const parts: string[] = [];
-  const schemaFile = path.join(tmpRoot, '_schema.md');
-  const indexFile = path.join(tmpRoot, 'index.md');
-  if (existsSync(schemaFile)) {
-    parts.push(`### _schema.md\n\n${await readFile(schemaFile, 'utf8')}`);
-  }
-  if (existsSync(indexFile)) {
-    parts.push(`### index.md\n\n${await readFile(indexFile, 'utf8')}`);
-  }
-  const pagesMap = await readPagesMap(path.join(tmpRoot, 'pages'));
-  const rels = [...pagesMap.keys()].sort((a, b) => a.localeCompare(b));
-  for (const rel of rels) {
-    parts.push(`### pages/${rel}\n\n${pagesMap.get(rel)!}`);
-  }
-  return parts.length === 0 ? '_(wiki is empty)_' : parts.join('\n\n---\n\n');
-}
-
 export async function runSandboxedSync(args: {
   sessionId: string;
   model?: string;
@@ -994,27 +1196,28 @@ export async function runSandboxedSync(args: {
   changeset: PageChange[];
   syncedThroughMessageId: string | null;
   messageCount: number;
+  hasMore: boolean;
 }> {
   const { sessionId, model = DEFAULT_SYNC_MODEL } = args;
 
   const ctx = loadSessionContext(sessionId);
   const allProjects = loadAllProjects();
   const scopes = buildProjectScopes(ctx.projectId, allProjects);
+  const activeSlug = scopes.find((s) => s.isActive)?.slug ?? '';
 
-  const { messages, lastMessageId } = loadMessagesSinceSync(
-    sessionId,
-    ctx.lastSyncedMessageId,
-  );
+  const { messages } = loadMessagesSinceSync(sessionId, ctx.lastSyncedMessageId);
   if (messages.length === 0) {
-    return { changeset: [], syncedThroughMessageId: null, messageCount: 0 };
+    return { changeset: [], syncedThroughMessageId: null, messageCount: 0, hasMore: false };
   }
 
-  const filtered = filterMessages(messages);
-  if (filtered.length === 0) {
+  // Ingest the backlog oldest-first, one budget-sized window per run.
+  const window = buildTranscriptWindow(messages);
+  if (window.messages.length === 0) {
     return {
       changeset: [],
-      syncedThroughMessageId: lastMessageId,
-      messageCount: messages.length,
+      syncedThroughMessageId: window.throughMessageId,
+      messageCount: window.rowCount,
+      hasMore: window.hasMore,
     };
   }
 
@@ -1035,19 +1238,34 @@ export async function runSandboxedSync(args: {
   });
 
   try {
-    const wikiSnapshot = await readSandboxSnapshot(tmpRoot);
-    const transcript = filtered
+    // The agent sees the resolved path (/private/var/... on macOS), so the
+    // guard must accept both spellings of the sandbox dir.
+    const realRoot = await realpath(tmpRoot);
+    const roots = [tmpRoot, realRoot];
+    const schemaFile = path.join(tmpRoot, '_schema.md');
+    const catalog = buildWikiCatalog({
+      schema: existsSync(schemaFile) ? await readFile(schemaFile, 'utf8') : null,
+      pages: baseline,
+      activeSlug,
+    });
+    const transcript = window.messages
       .map((m) => `### ${m.role === 'user' ? 'User' : 'AI'}\n\n${m.content}`)
       .join('\n\n---\n\n');
     const prompt = [
-      '# Existing wiki snapshot',
+      '# Existing wiki',
       '',
-      wikiSnapshot,
+      catalog,
       '',
       '---',
       '',
       '# Conversation snippet to ingest',
       '',
+      ...(window.hasMore
+        ? [
+            '_The oldest part of a longer backlog — later messages are ingested in a later run._',
+            '',
+          ]
+        : []),
       transcript,
     ].join('\n');
 
@@ -1056,34 +1274,50 @@ export async function runSandboxedSync(args: {
       () => abortController.abort(),
       SANDBOX_TIMEOUT_MS,
     );
-    const guardSandboxWrite = async (
+    const guard = async (
       toolName: string,
       input: Record<string, unknown>,
-    ): Promise<{ behavior: 'allow' } | { behavior: 'deny'; message: string }> =>
-      sandboxWriteGuard(tmpRoot, toolName, input);
+    ): Promise<SandboxDecision> => sandboxToolGuard(roots, toolName, input);
     const sandboxAddendum =
-      '\n\n## Sandbox (IMPORTANT)\nYour working directory IS the wiki root. Read and write ONLY relative paths (`pages/<name>.md`, `index.md`). Never use absolute paths like `~/.pinloom/wiki/...` — writes outside the working directory are rejected.';
+      '\n\n## Sandbox (IMPORTANT)\nYour working directory is the wiki root. Read and write only files inside it (`pages/<name>.md`); any other path is refused. Your only tools are Read, Edit, Write, Glob and Grep.';
+    let result: SDKResultMessage | null = null;
     try {
       const q = query({
         prompt,
         options: {
-          cwd: tmpRoot,
-          systemPrompt: buildSyncSystemPrompt(scopes) + sandboxAddendum,
+          cwd: realRoot,
+          systemPrompt: buildSyncSystemPrompt(scopes, { sandbox: true }) + sandboxAddendum,
           model,
           maxTurns: 30,
-          permissionMode: 'bypassPermissions',
-          allowedTools: ['Read', 'Edit', 'Write', 'Glob', 'Grep'],
-          canUseTool: guardSandboxWrite,
+          // Locked down: exactly these tools, nothing from the user's
+          // settings, hooks or MCP servers, and every call the CLI doesn't
+          // auto-allow is decided by the guard. Never bypassPermissions (or
+          // Write/Edit in allowedTools): both approve calls before canUseTool
+          // runs, which once left the guard dead and the agent with Bash,
+          // WebFetch and every user MCP tool.
+          tools: SANDBOX_TOOLS,
+          permissionMode: 'default',
+          canUseTool: guard,
+          settingSources: [],
+          mcpServers: {},
+          strictMcpConfig: true,
           abortController,
+          // Throwaway run in a tempdir — don't leave a transcript folder in
+          // ~/.claude/projects for every attempt.
+          persistSession: false,
         } as Parameters<typeof query>[0]['options'],
       });
       try {
         for await (const message of q) {
           if (abortController.signal.aborted) break;
-          // We don't need the text result — the changeset is derived from the
-          // resulting files on disk.
-          void message;
+          // The changeset comes from the files on disk; only the final result
+          // matters here, to tell a clean run from a failed one.
+          if (message.type === 'result') result = message;
         }
+      } catch (err) {
+        // The SDK throws right after yielding an error result (and on abort).
+        // When we have the result or know we aborted, judge the run below.
+        if (!result && !abortController.signal.aborted) throw err;
       } finally {
         try {
           const maybeClose = (q as unknown as { close?: () => void }).close;
@@ -1098,10 +1332,16 @@ export async function runSandboxedSync(args: {
 
     const current = await readPagesMap(path.join(tmpRoot, 'pages'));
     const changeset = computeChangeset(baseline, current);
+    const failure = syncRunError(result, abortController.signal.aborted);
+    // Out of turns mid-run: what it already wrote is still worth reviewing.
+    // With nothing written it's a failure, so the window isn't marked done.
+    const partialOk = result?.subtype === 'error_max_turns' && changeset.length > 0;
+    if (failure && !partialOk) throw new Error(`wiki sync failed: ${failure}`);
     return {
       changeset,
-      syncedThroughMessageId: lastMessageId,
-      messageCount: messages.length,
+      syncedThroughMessageId: window.throughMessageId,
+      messageCount: window.rowCount,
+      hasMore: window.hasMore,
     };
   } finally {
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
@@ -1114,4 +1354,5 @@ export const _internal = {
   hasFrontmatter,
   buildFrontmatter,
   migrateLegacyLayout,
+  loadMessagesSinceSync,
 };

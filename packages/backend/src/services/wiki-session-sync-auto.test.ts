@@ -1,6 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDb } from '../db/connection.js';
-import { pickSessionSyncTarget } from './wiki-session-sync-auto.js';
+import { pickSessionSyncTarget, stageSessionSync } from './wiki-session-sync-auto.js';
+import { runSandboxedSync } from './wiki-sync.js';
+
+// Only the LLM-backed sandbox run is faked; everything else is the real module.
+vi.mock('./wiki-sync.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./wiki-sync.js')>()),
+  runSandboxedSync: vi.fn(),
+}));
 
 const db = getDb();
 const NOW = Date.UTC(2026, 0, 10, 12, 0, 0);
@@ -109,5 +116,63 @@ describe('pickSessionSyncTarget', () => {
     seedMessages('s1', 31, iso(2 * HOUR));
     seedMessages('s2', 50, iso(2 * HOUR));
     expect(pickSessionSyncTarget(db, NOW)?.sessionId).toBe('s2');
+  });
+});
+
+describe('stageSessionSync', () => {
+  beforeEach(reset);
+  afterEach(reset);
+
+  const cursorOf = (sid: string) =>
+    (db.prepare('SELECT last_synced_message_id AS c FROM sessions WHERE id = ?').get(sid) as {
+      c: string | null;
+    }).c;
+
+  it('moves the cursor past a clean run that found nothing to capture', async () => {
+    seedProject('p1');
+    seedSession('s1', 'p1');
+    seedMessages('s1', 3, iso(2 * HOUR));
+    vi.mocked(runSandboxedSync).mockResolvedValue({
+      changeset: [],
+      syncedThroughMessageId: 'm-s1-2',
+      messageCount: 3,
+      hasMore: true,
+    });
+
+    const r = await stageSessionSync('s1');
+
+    expect(r.staged).toBe(0);
+    expect(cursorOf('s1')).toBe('m-s1-2');
+  });
+
+  it('keeps the cursor while an earlier sync proposal for the session is still pending', async () => {
+    seedProject('p1');
+    seedSession('s1', 'p1');
+    seedMessages('s1', 3, iso(2 * HOUR));
+    db.prepare(
+      'INSERT INTO wiki_proposals (id,kind,status,title,rel_path,payload,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
+    ).run('wp1', 'replace_page', 'pending', 'Sync', 'a.md', JSON.stringify({ sessionId: 's1' }), 't', 't');
+    vi.mocked(runSandboxedSync).mockResolvedValue({
+      changeset: [],
+      syncedThroughMessageId: 'm-s1-2',
+      messageCount: 3,
+      hasMore: false,
+    });
+
+    await stageSessionSync('s1');
+
+    expect(cursorOf('s1')).toBeNull();
+  });
+
+  it('leaves the cursor alone when the run fails', async () => {
+    seedProject('p1');
+    seedSession('s1', 'p1');
+    seedMessages('s1', 3, iso(2 * HOUR));
+    vi.mocked(runSandboxedSync).mockRejectedValue(
+      new Error('wiki sync failed: Prompt is too long'),
+    );
+
+    await expect(stageSessionSync('s1')).rejects.toThrow(/Prompt is too long/);
+    expect(cursorOf('s1')).toBeNull();
   });
 });
