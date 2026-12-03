@@ -61,6 +61,8 @@ describe('resolvedToolGuard (symlinks)', () => {
     await symlink(path.join(base, 'outside', 'secret.txt'), path.join(base, 'proj', 'leak.txt'));
     await symlink('../outside', path.join(base, 'proj', 'linkdir'));
     await symlink('pages', path.join(base, 'proj', 'alias')); // stays inside
+    await symlink(path.join(base, 'outside', 'created.md'), path.join(base, 'proj', 'dangling.md'));
+    await symlink(path.join(base, 'outside', 'nodir'), path.join(base, 'proj', 'danglingdir'));
     scope = {
       tools: ['Read', 'Write', 'Grep'],
       roots: await scopeRoots(path.join(base, 'proj')),
@@ -79,6 +81,12 @@ describe('resolvedToolGuard (symlinks)', () => {
     expect(
       (await resolvedToolGuard(scope, 'Write', { file_path: 'linkdir/new.md', content: 'x' })).behavior,
     ).toBe('deny');
+    // Dangling links: writing through them would create their outside target.
+    for (const file_path of ['dangling.md', 'danglingdir/x.md']) {
+      expect((await resolvedToolGuard(scope, 'Write', { file_path, content: 'x' })).behavior).toBe(
+        'deny',
+      );
+    }
   });
 
   it('allows real files, new files and symlinks that stay inside', async () => {

@@ -8,7 +8,7 @@
 // allowedTools: both approve calls before canUseTool runs, and allowedTools
 // approves without restricting. That combination once gave every background
 // agent Bash, WebFetch and all of the user's MCP tools.
-import { realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { Options, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 
@@ -83,7 +83,9 @@ function isInside(root: string, target: string): boolean {
 
 // Real path of `target`, or — for a file about to be created — of its deepest
 // existing ancestor with the missing tail re-appended. null when it can't be
-// resolved for any reason other than not existing yet (loop, permissions, …).
+// resolved for any reason other than not existing yet (loop, permissions, …),
+// including a dangling symlink: writing through one would create its outside
+// target.
 async function realTarget(target: string): Promise<string | null> {
   const tail: string[] = [];
   let probe = target;
@@ -92,6 +94,8 @@ async function realTarget(target: string): Promise<string | null> {
       return path.join(await realpath(probe), ...tail);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      // realpath says ENOENT for a dangling link too; lstat tells them apart.
+      if (await lstat(probe).then(() => true, () => false)) return null;
       const parent = path.dirname(probe);
       if (parent === probe) return null;
       tail.unshift(path.basename(probe));
