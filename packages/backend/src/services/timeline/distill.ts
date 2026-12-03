@@ -8,6 +8,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { lockedDownOptions } from '../agent-lockdown.js';
 
 const execFileP = promisify(execFile);
 
@@ -146,12 +147,12 @@ const defaultRunDistill: RunDistill = async (prompt, model) => {
       model,
       // 2, not 1: a single-turn cap fails with "reached maximum number of turns
       // (1)" whenever the model spends its only turn on a thinking block or a
-      // (denied) tool attempt before emitting the summary text. allowedTools is
-      // empty so there is no tool loop to run away — the extra turn just lets the
-      // model finalize. Still bounded by DISTILL_TIMEOUT_MS.
+      // (denied) tool attempt before emitting the summary text. The agent has no
+      // tools, so there is no tool loop to run away — the extra turn just lets
+      // the model finalize. Still bounded by DISTILL_TIMEOUT_MS.
       maxTurns: 2,
-      permissionMode: 'bypassPermissions',
-      allowedTools: [],
+      // No tools at all, nothing from the user's settings or MCP servers.
+      ...lockedDownOptions(),
       abortController,
     } as Parameters<typeof query>[0]['options'],
   });

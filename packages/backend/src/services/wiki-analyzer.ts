@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
@@ -9,6 +9,7 @@ import { getDb } from '../db/connection.js';
 import { getProjectWikiSlugByProjectId, runOnWikiChain } from './wiki-sync.js';
 import { getPagesDir } from './wiki-reader.js';
 import { createProposal } from './wiki-proposals.js';
+import { lockedDownOptions, scopeRoots } from './agent-lockdown.js';
 
 interface ProjectRow {
   id: string;
@@ -71,10 +72,11 @@ Skip:
 
 ## Constraints
 
-- You are READ-ONLY. Allowed tools: Read, Glob, Grep, Bash.
-- Use Bash ONLY for read-only inspection (\`ls\`, \`cat\`, \`tree\`,
-  \`wc\`, \`find\`, \`head\`, \`tail\`). Never run state-changing commands,
-  installers, builds, tests, or git mutations.
+- You are READ-ONLY. Your only tools are Read, Glob and Grep, and they
+  reach only files inside the project directory.
+- The first message gives the directory layout. Find files with Glob
+  using specific patterns (e.g. \`src/**/*.ts\`, \`**/package.json\`; it
+  returns at most 100 paths) and open them with Read.
 - Hard cap: at most ~50 file reads. Be selective — start with
   \`package.json\` / \`pyproject.toml\` / \`go.mod\` etc., the README,
   \`tsconfig.json\`, then sample 3-5 representative source files.
@@ -290,6 +292,54 @@ export async function resolveAnalysisCwd(projectCwd: string): Promise<AnalysisCw
   }
 }
 
+const LAYOUT_SKIP = new Set([
+  '.git', 'node_modules', 'dist', 'build', 'out', '.next', '.nuxt', '.turbo',
+  '.cache', 'coverage', 'target', 'vendor', '__pycache__', '.venv', 'venv',
+]);
+const LAYOUT_MAX_LINES = 200;
+
+/**
+ * The project's top two levels, for the analyzer's prompt: it has no shell, and
+ * Glob lists only files (at most 100, node_modules included), so without this
+ * it can't see the folder structure. Level 1 lists everything; level 2 lists
+ * subfolders plus a file count. Symlinks are marked, never followed.
+ */
+export async function describeLayout(root: string): Promise<string> {
+  const lines: string[] = [];
+  let truncated = false;
+  const list = async (dir: string) =>
+    (await readdir(dir, { withFileTypes: true }).catch(() => [])).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+  for (const top of await list(root)) {
+    if (lines.length >= LAYOUT_MAX_LINES) {
+      truncated = true;
+      break;
+    }
+    if (top.isSymbolicLink()) {
+      lines.push(`${top.name} (symlink)`);
+    } else if (!top.isDirectory()) {
+      lines.push(top.name);
+    } else if (LAYOUT_SKIP.has(top.name)) {
+      lines.push(`${top.name}/ (skipped)`);
+    } else {
+      lines.push(`${top.name}/`);
+      const inner = await list(path.join(root, top.name));
+      for (const sub of inner) {
+        if (sub.isDirectory() && !LAYOUT_SKIP.has(sub.name)) lines.push(`  ${sub.name}/`);
+      }
+      const files = inner.filter((e) => !e.isDirectory()).length;
+      if (files > 0) lines.push(`  (${files} file${files === 1 ? '' : 's'})`);
+    }
+  }
+  if (lines.length > LAYOUT_MAX_LINES) {
+    lines.length = LAYOUT_MAX_LINES;
+    truncated = true;
+  }
+  if (truncated) lines.push('… (truncated)');
+  return lines.length > 0 ? lines.join('\n') : '(empty)';
+}
+
 export async function runConventionsAnalysis(
   projectId: string,
   options?: { model?: string; startedAt?: string; stageProposal?: boolean },
@@ -332,7 +382,16 @@ export async function runConventionsAnalysis(
     existingPageContent,
   });
 
-  const initialPrompt = `Analyze the project at \`${analyzeCwd}\` for conventions. Return the markdown body of the wiki page only.`;
+  const layout = await describeLayout(analyzeCwd);
+  const initialPrompt = [
+    `Analyze the project at \`${analyzeCwd}\` for conventions. Return the markdown body of the wiki page only.`,
+    '',
+    '## Directory layout (top two levels; dependencies and build output skipped)',
+    '',
+    '```',
+    layout,
+    '```',
+  ].join('\n');
 
   const abortController = new AbortController();
   activeAnalyses.set(projectId, abortController);
@@ -357,10 +416,15 @@ export async function runConventionsAnalysis(
         systemPrompt,
         model: options?.model ?? DEFAULT_ANALYZE_MODEL,
         maxTurns: 30,
-        permissionMode: 'bypassPermissions',
-        // Read-only toolset — no Write/Edit, so the agent cannot modify
-        // the codebase. The system prompt forbids state-changing Bash.
-        allowedTools: ['Read', 'Glob', 'Grep', 'Bash(command:*)'],
+        // Read-only and confined to the project: no Bash or Write/Edit, so a
+        // prompt injection in the codebase can't run commands, change files
+        // or read anything outside it.
+        ...lockedDownOptions({
+          tools: ['Read', 'Glob', 'Grep'],
+          roots: await scopeRoots(analyzeCwd),
+          label: 'the project',
+          hint: 'Read only files inside the project directory.',
+        }),
         abortController,
         includePartialMessages: false,
       } as Parameters<typeof query>[0]['options'],

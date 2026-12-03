@@ -4,7 +4,6 @@ import {
   mkdtemp,
   readFile,
   readdir,
-  realpath,
   rename,
   rm,
   stat,
@@ -16,6 +15,14 @@ import path from 'node:path';
 import { query, type SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { getDb } from '../db/connection.js';
 import { parseFrontmatter } from './wiki-reader.js';
+import {
+  lockedDownOptions,
+  scopeRoots,
+  scopedToolGuard,
+  type ScopedTool,
+  type ToolDecision,
+  type ToolScope,
+} from './agent-lockdown.js';
 
 const WIKI_ROOT = path.join(os.homedir(), '.pinloom', 'wiki');
 const PAGES_DIR = path.join(WIKI_ROOT, 'pages');
@@ -430,51 +437,6 @@ async function migrateLegacyLayout(): Promise<MigrationReport> {
   return report;
 }
 
-async function readWikiPagesFlat(): Promise<
-  { name: string; body: string; relPath: string }[]
-> {
-  if (!existsSync(PAGES_DIR)) return [];
-  const out: { name: string; body: string; relPath: string }[] = [];
-  const entries = await readdir(PAGES_DIR);
-  for (const entry of entries) {
-    const full = path.join(PAGES_DIR, entry);
-    const st = await stat(full).catch(() => null);
-    if (!st) continue;
-    if (st.isDirectory()) {
-      // Promoted topic directory — read its index.md as the entry point.
-      const inner = path.join(full, 'index.md');
-      if (existsSync(inner)) {
-        const body = await readFile(inner, 'utf8');
-        out.push({ name: `${entry}/index.md`, body, relPath: `${entry}/index.md` });
-      }
-      continue;
-    }
-    if (!entry.endsWith('.md')) continue;
-    const body = await readFile(full, 'utf8');
-    out.push({ name: entry, body, relPath: entry });
-  }
-  out.sort((a, b) => a.name.localeCompare(b.name));
-  return out;
-}
-
-async function readWikiSnapshot(): Promise<string> {
-  const parts: string[] = [];
-
-  if (existsSync(SCHEMA_FILE)) {
-    parts.push(`### ~/.pinloom/wiki/_schema.md\n\n${await readFile(SCHEMA_FILE, 'utf8')}`);
-  }
-  if (existsSync(INDEX_FILE)) {
-    parts.push(`### ~/.pinloom/wiki/index.md\n\n${await readFile(INDEX_FILE, 'utf8')}`);
-  }
-
-  const pages = await readWikiPagesFlat();
-  for (const p of pages) {
-    parts.push(`### ~/.pinloom/wiki/pages/${p.relPath}\n\n${p.body}`);
-  }
-
-  return parts.length === 0 ? '_(wiki is empty)_' : parts.join('\n\n---\n\n');
-}
-
 interface ProjectScope {
   projectId: string;
   name: string | null;
@@ -623,48 +585,14 @@ Briefly summarize:
 - No preamble.`;
 }
 
-interface SyncResult {
-  output: string;
-  lastSyncedMessageId: string | null;
-  messageCount: number;
-  migration?: MigrationReport;
-}
-
-// Global serialization — only one wiki sync may run at a time. The wiki
-// lives in a single shared `pages/` tree, and the sync agent reads +
-// writes the directory plus `index.md` as a transaction. Two concurrent
-// agents would race on snapshot/index updates and last-write-wins on
-// overlapping pages.
-//
-// We queue rather than reject: each runWikiSync() call attaches to a
-// Promise chain and resolves with its own result when its turn comes up.
-// The HTTP request just stays open longer if there's a queue ahead of it.
-//
-// Same-session dedup: if a request for the same session is already
-// running or queued, return the existing in-flight Promise so the second
-// click is idempotent rather than enqueueing a duplicate.
-
+// The shared wiki write chain. Everything that mutates ~/.pinloom/wiki (a
+// sync's sandbox copy, proposal accepts, direct conventions writes) runs on it
+// one at a time, so two writers never race on pages/ + index.md.
 let syncChain: Promise<unknown> = Promise.resolve();
-const pendingBySession = new Map<string, Promise<SyncResult>>();
-
-export interface SyncQueueState {
-  active: { sessionId: string; startedAt: string } | null;
-  queuedSessionIds: string[];
-}
-
-let queueState: SyncQueueState = { active: null, queuedSessionIds: [] };
-
-export function getSyncQueueState(): SyncQueueState {
-  return {
-    active: queueState.active ? { ...queueState.active } : null,
-    queuedSessionIds: [...queueState.queuedSessionIds],
-  };
-}
 
 // Run `fn` exclusively on the shared wiki write chain, so a gardener
 // proposal-apply never races a concurrent session sync (or another apply) —
-// both mutate ~/.pinloom/wiki/pages + index.md. Mirrors how runWikiSync
-// serializes onto syncChain.
+// both mutate ~/.pinloom/wiki/pages + index.md.
 export function runOnWikiChain<T>(fn: () => Promise<T>): Promise<T> {
   const ourTurn = syncChain.then(fn, fn);
   syncChain = ourTurn.then(
@@ -674,171 +602,14 @@ export function runOnWikiChain<T>(fn: () => Promise<T>): Promise<T> {
   return ourTurn;
 }
 
-export async function runWikiSync(args: {
-  sessionId: string;
-  model?: string;
-}): Promise<SyncResult> {
-  const { sessionId, model = DEFAULT_SYNC_MODEL } = args;
-
-  const existing = pendingBySession.get(sessionId);
-  if (existing) return existing;
-
-  queueState = {
-    ...queueState,
-    queuedSessionIds: [...queueState.queuedSessionIds, sessionId],
-  };
-
-  const ourTurn = syncChain.then(async () => {
-    queueState = {
-      active: { sessionId, startedAt: new Date().toISOString() },
-      queuedSessionIds: queueState.queuedSessionIds.filter((id) => id !== sessionId),
-    };
-    try {
-      return await runWikiSyncInner({ sessionId, model });
-    } finally {
-      if (queueState.active?.sessionId === sessionId) {
-        queueState = { ...queueState, active: null };
-      }
-    }
-  });
-
-  // Keep the chain alive even if our turn throws.
-  syncChain = ourTurn.catch(() => undefined);
-
-  pendingBySession.set(sessionId, ourTurn);
-  ourTurn.finally(() => {
-    if (pendingBySession.get(sessionId) === ourTurn) {
-      pendingBySession.delete(sessionId);
-    }
-  });
-
-  return ourTurn;
-}
-
-async function runWikiSyncInner(args: {
-  sessionId: string;
-  model: string;
-}): Promise<SyncResult> {
-  const { sessionId, model } = args;
-
-  await ensureWikiLayout();
-  const migration = await migrateLegacyLayout();
-
-  const ctx = loadSessionContext(sessionId);
-  const allProjects = loadAllProjects();
-  const scopes = buildProjectScopes(ctx.projectId, allProjects);
-
-  const { messages, lastMessageId } = loadMessagesSinceSync(
-    sessionId,
-    ctx.lastSyncedMessageId,
-  );
-  if (messages.length === 0) {
-    return {
-      output: 'No new messages since last sync. Wiki is up to date.',
-      lastSyncedMessageId: null,
-      messageCount: 0,
-      migration,
-    };
-  }
-
-  const filtered = filterMessages(messages);
-  if (filtered.length === 0) {
-    return {
-      output: 'New messages contained no syncable content.',
-      lastSyncedMessageId: lastMessageId,
-      messageCount: messages.length,
-      migration,
-    };
-  }
-
-  const wikiSnapshot = await readWikiSnapshot();
-
-  const transcript = filtered
-    .map((m) => `### ${m.role === 'user' ? 'User' : 'AI'}\n\n${m.content}`)
-    .join('\n\n---\n\n');
-
-  const prompt = [
-    '# Existing wiki snapshot',
-    '',
-    wikiSnapshot,
-    '',
-    '---',
-    '',
-    '# Conversation snippet to ingest',
-    '',
-    transcript,
-  ].join('\n');
-
-  const abortController = new AbortController();
-  const q = query({
-    prompt,
-    options: {
-      cwd: WIKI_ROOT,
-      systemPrompt: buildSyncSystemPrompt(scopes),
-      model,
-      maxTurns: 30,
-      permissionMode: 'bypassPermissions',
-      allowedTools: ['Read', 'Edit', 'Write', 'Glob', 'Grep'],
-      abortController,
-    } as Parameters<typeof query>[0]['options'],
-  });
-
-  let summary = '';
-  try {
-    for await (const message of q) {
-      const anyMsg = message as unknown as {
-        type: string;
-        message?: {
-          content?: Array<{ type: string; text?: string }>;
-        };
-        result?: string;
-        subtype?: string;
-      };
-      if (anyMsg.type === 'assistant') {
-        const content = anyMsg.message?.content ?? [];
-        for (const block of content) {
-          if (block.type === 'text' && block.text) {
-            summary = block.text;
-          }
-        }
-      } else if (anyMsg.type === 'result' && anyMsg.subtype === 'success' && anyMsg.result) {
-        if (anyMsg.result.length > summary.length) summary = anyMsg.result;
-      }
-    }
-  } finally {
-    try {
-      const maybeClose = (q as unknown as { close?: () => void }).close;
-      if (typeof maybeClose === 'function') maybeClose.call(q);
-    } catch {
-      // best-effort cleanup
-    }
-  }
-
-  if (lastMessageId) {
-    const now = new Date().toISOString();
-    getDb()
-      .prepare(
-        'UPDATE sessions SET last_synced_message_id = ?, updated_at = ? WHERE id = ?',
-      )
-      .run(lastMessageId, now, sessionId);
-  }
-
-  return {
-    output: summary || 'Sync completed. (No summary returned.)',
-    lastSyncedMessageId: lastMessageId,
-    messageCount: messages.length,
-    migration,
-  };
-}
-
 // ─── Sandboxed sync → changeset (proposal-preview path) ───
 //
 // The manual "Sync" button used to run the distill agent directly against the
-// real wiki (runWikiSyncInner). The proposal-preview flow instead runs the SAME
-// agent inside a throwaway tempdir copy of the wiki, diffs the result against a
-// baseline snapshot, and returns a changeset the route stages as reviewable
-// proposals. Nothing in the real wiki is touched here, and the session's synced
-// cursor is NOT advanced (that happens on accept).
+// real wiki. The proposal-preview flow instead runs the SAME agent inside a
+// throwaway tempdir copy of the wiki, diffs the result against a baseline
+// snapshot, and returns a changeset the route stages as reviewable proposals.
+// Nothing in the real wiki is touched here, and the session's synced cursor is
+// NOT advanced (that happens on accept).
 
 const SANDBOX_TIMEOUT_MS = 8 * 60_000; // abort a hung sandbox distill after 8 min
 
@@ -1035,64 +806,27 @@ export interface PageChange {
   op: 'replace' | 'archive';
 }
 
-// The only tools the sync agent gets, and the input key holding each one's path.
-const SANDBOX_TOOL_PATH_KEY = {
-  Read: 'file_path',
-  Edit: 'file_path',
-  Write: 'file_path',
-  Glob: 'path',
-  Grep: 'path',
-} as const;
-export const SANDBOX_TOOLS = Object.keys(SANDBOX_TOOL_PATH_KEY);
+// The only tools the sync agent gets.
+export const SANDBOX_TOOLS: readonly ScopedTool[] = ['Read', 'Edit', 'Write', 'Glob', 'Grep'];
 
-export type SandboxDecision =
-  | { behavior: 'allow'; updatedInput: Record<string, unknown> }
-  | { behavior: 'deny'; message: string };
+function sandboxScope(roots: string | readonly string[]): ToolScope {
+  return {
+    tools: SANDBOX_TOOLS,
+    roots: typeof roots === 'string' ? [roots] : roots,
+    label: 'the wiki sandbox',
+    hint: 'Use only files under pages/ in your working directory.',
+  };
+}
 
 // HARD sandbox containment (exported for tests), run as the agent's
-// `canUseTool`. Only the SANDBOX_TOOLS are allowed, and only on paths inside the
-// sandbox — reads included, so injected text in a transcript can't pull other
-// files into a proposal. `roots` lists every spelling of the sandbox dir: on
-// macOS the tempdir is reachable as both /var/... and /private/var/..., and the
-// agent sees the latter.
-//
-// This only works because runSandboxedSync does NOT use bypassPermissions or
-// list Write/Edit in allowedTools: either one auto-approves the call before
-// canUseTool is ever asked.
+// `canUseTool` — see scopedToolGuard. `roots` lists every spelling of the
+// sandbox dir (macOS /var vs /private/var).
 export function sandboxToolGuard(
   roots: string | readonly string[],
   toolName: string,
   input: Record<string, unknown>,
-): SandboxDecision {
-  if (!Object.hasOwn(SANDBOX_TOOL_PATH_KEY, toolName)) {
-    return { behavior: 'deny', message: `Refused: ${toolName} is not available in the wiki sandbox.` };
-  }
-  // A glob can point outside the search root on its own (absolute, ~, ..).
-  const glob = toolName === 'Glob' ? input.pattern : toolName === 'Grep' ? input.glob : undefined;
-  if (
-    typeof glob === 'string' &&
-    (path.isAbsolute(glob) || glob.startsWith('~') || glob.split(/[\\/]/).includes('..'))
-  ) {
-    return {
-      behavior: 'deny',
-      message: `Refused: ${toolName} pattern must stay inside the wiki sandbox (relative, no "..").`,
-    };
-  }
-  const target = input[SANDBOX_TOOL_PATH_KEY[toolName as keyof typeof SANDBOX_TOOL_PATH_KEY]];
-  if (target === undefined) return { behavior: 'allow', updatedInput: input }; // defaults to cwd
-  if (typeof target !== 'string') {
-    return { behavior: 'deny', message: `Refused: ${toolName} needs a path inside the wiki sandbox.` };
-  }
-  const inside = (Array.isArray(roots) ? roots : [roots as string]).some((root) => {
-    const rel = path.relative(root, path.resolve(root, target));
-    return !rel.startsWith('..') && !path.isAbsolute(rel);
-  });
-  return inside
-    ? { behavior: 'allow', updatedInput: input }
-    : {
-        behavior: 'deny',
-        message: `Refused: ${toolName} outside the wiki sandbox. Use only files under pages/ in your working directory.`,
-      };
+): ToolDecision {
+  return scopedToolGuard(sandboxScope(roots), toolName, input);
 }
 
 const CONVENTIONS_PAGE_RE = /^conventions-.*\.md$/;
@@ -1133,9 +867,9 @@ export function computeChangeset(
   return out;
 }
 
-// Recursively collect every page under <dir>/pages into a Map<relPath, bytes>.
-// Mirrors readWikiPagesFlat's flat + promoted-dir handling but against an
-// arbitrary pages directory (the real one or the sandbox copy).
+// Collect every page under <dir>/pages into a Map<relPath, bytes>: flat
+// `<name>.md` files plus each promoted topic dir's `<topic>/index.md`. Works on
+// any pages directory (the real one or the sandbox copy).
 async function readPagesMap(pagesDir: string): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (!existsSync(pagesDir)) return out;
@@ -1240,8 +974,8 @@ export async function runSandboxedSync(args: {
   try {
     // The agent sees the resolved path (/private/var/... on macOS), so the
     // guard must accept both spellings of the sandbox dir.
-    const realRoot = await realpath(tmpRoot);
-    const roots = [tmpRoot, realRoot];
+    const roots = await scopeRoots(tmpRoot);
+    const realRoot = roots[1];
     const schemaFile = path.join(tmpRoot, '_schema.md');
     const catalog = buildWikiCatalog({
       schema: existsSync(schemaFile) ? await readFile(schemaFile, 'utf8') : null,
@@ -1274,10 +1008,6 @@ export async function runSandboxedSync(args: {
       () => abortController.abort(),
       SANDBOX_TIMEOUT_MS,
     );
-    const guard = async (
-      toolName: string,
-      input: Record<string, unknown>,
-    ): Promise<SandboxDecision> => sandboxToolGuard(roots, toolName, input);
     const sandboxAddendum =
       '\n\n## Sandbox (IMPORTANT)\nYour working directory is the wiki root. Read and write only files inside it (`pages/<name>.md`); any other path is refused. Your only tools are Read, Edit, Write, Glob and Grep.';
     let result: SDKResultMessage | null = null;
@@ -1289,22 +1019,10 @@ export async function runSandboxedSync(args: {
           systemPrompt: buildSyncSystemPrompt(scopes, { sandbox: true }) + sandboxAddendum,
           model,
           maxTurns: 30,
-          // Locked down: exactly these tools, nothing from the user's
-          // settings, hooks or MCP servers, and every call the CLI doesn't
-          // auto-allow is decided by the guard. Never bypassPermissions (or
-          // Write/Edit in allowedTools): both approve calls before canUseTool
-          // runs, which once left the guard dead and the agent with Bash,
-          // WebFetch and every user MCP tool.
-          tools: SANDBOX_TOOLS,
-          permissionMode: 'default',
-          canUseTool: guard,
-          settingSources: [],
-          mcpServers: {},
-          strictMcpConfig: true,
+          // Exactly SANDBOX_TOOLS, guarded to the sandbox; nothing from the
+          // user's settings, hooks or MCP servers; no transcript left behind.
+          ...lockedDownOptions(sandboxScope(roots)),
           abortController,
-          // Throwaway run in a tempdir — don't leave a transcript folder in
-          // ~/.claude/projects for every attempt.
-          persistSession: false,
         } as Parameters<typeof query>[0]['options'],
       });
       try {
