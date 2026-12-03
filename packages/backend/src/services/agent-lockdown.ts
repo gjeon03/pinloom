@@ -38,9 +38,10 @@ export interface ToolScope {
   hint?: string;
 }
 
-// HARD containment, run as the agent's canUseTool. Only the scope's tools are
-// allowed, and only on paths inside one of its roots — reads included, so
-// injected text can't pull other files into the agent's output.
+// HARD containment by path (lexical). Only the scope's tools are allowed, and
+// only on paths inside one of its roots — reads included, so injected text
+// can't pull other files into the agent's output. The agent's canUseTool is
+// resolvedToolGuard, which adds the symlink check on top.
 export function scopedToolGuard(
   scope: ToolScope,
   toolName: string,
@@ -66,15 +67,62 @@ export function scopedToolGuard(
   if (typeof target !== 'string') {
     return { behavior: 'deny', message: `Refused: ${toolName} needs a path inside ${label}.` };
   }
-  const inside = scope.roots.some((root) => {
-    const rel = path.relative(root, path.resolve(root, target));
-    return !rel.startsWith('..') && !path.isAbsolute(rel);
-  });
+  const inside = scope.roots.some((root) => isInside(root, path.resolve(root, target)));
   return inside
     ? { behavior: 'allow', updatedInput: input }
     : {
         behavior: 'deny',
         message: `Refused: ${toolName} outside ${label}.${scope.hint ? ` ${scope.hint}` : ''}`,
+      };
+}
+
+function isInside(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+// Real path of `target`, or — for a file about to be created — of its deepest
+// existing ancestor with the missing tail re-appended. null when it can't be
+// resolved for any reason other than not existing yet (loop, permissions, …).
+async function realTarget(target: string): Promise<string | null> {
+  const tail: string[] = [];
+  let probe = target;
+  for (;;) {
+    try {
+      return path.join(await realpath(probe), ...tail);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      const parent = path.dirname(probe);
+      if (parent === probe) return null;
+      tail.unshift(path.basename(probe));
+      probe = parent;
+    }
+  }
+}
+
+// The full guard behind lockedDownOptions: scopedToolGuard, plus the real path
+// must stay inside the scope too. The lexical check alone misses symlinks —
+// for a symlink inside the scope that points outside it, the CLI resolves the
+// link, sees an outside path, asks canUseTool, and the lexical check approves
+// it (a codebase can commit such a link: `docs/x -> ~/.ssh/id_rsa`).
+export async function resolvedToolGuard(
+  scope: ToolScope,
+  toolName: string,
+  input: Record<string, unknown>,
+): Promise<ToolDecision> {
+  const lexical = scopedToolGuard(scope, toolName, input);
+  if (lexical.behavior === 'deny') return lexical;
+  const target = input[TOOL_PATH_KEY[toolName as ScopedTool]];
+  if (typeof target !== 'string') return lexical; // no path: defaults to cwd
+  const [real, realRoots] = await Promise.all([
+    realTarget(path.resolve(scope.roots[0], target)),
+    Promise.all(scope.roots.map((r) => realpath(r).catch(() => r))),
+  ]);
+  return real !== null && realRoots.some((root) => isInside(root, real))
+    ? lexical
+    : {
+        behavior: 'deny',
+        message: `Refused: ${toolName} target resolves outside ${scope.label}.${scope.hint ? ` ${scope.hint}` : ''}`,
       };
 }
 
@@ -120,7 +168,7 @@ export function lockedDownOptions(scope?: ToolScope): LockedDownOptions {
     permissionMode: 'default',
     canUseTool: async (toolName, input): Promise<PermissionResult> =>
       scope
-        ? scopedToolGuard(scope, toolName, input)
+        ? resolvedToolGuard(scope, toolName, input)
         : { behavior: 'deny', message: `Refused: ${toolName} — this task has no tools.` },
     settingSources: [],
     mcpServers: {},

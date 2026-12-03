@@ -1,10 +1,14 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   backgroundAgentEnv,
   lockedDownOptions,
+  resolvedToolGuard,
+  scopeRoots,
   scopedToolGuard,
   type ToolScope,
 } from './agent-lockdown.js';
@@ -42,6 +46,49 @@ describe('scopedToolGuard', () => {
     expect(scopedToolGuard(READ_ONLY, 'Glob', { pattern: '/etc/*' }).behavior).toBe('deny');
     expect(scopedToolGuard(READ_ONLY, 'Grep', { pattern: 'x', glob: '~/.aws/*' }).behavior).toBe('deny');
     expect(scopedToolGuard(READ_ONLY, 'Read', { file_path: 42 }).behavior).toBe('deny');
+  });
+});
+
+describe('resolvedToolGuard (symlinks)', () => {
+  let base: string;
+  let scope: ToolScope;
+  beforeAll(async () => {
+    base = await mkdtemp(path.join(os.tmpdir(), 'lockdown-'));
+    await mkdir(path.join(base, 'proj', 'pages'), { recursive: true });
+    await mkdir(path.join(base, 'outside'));
+    await writeFile(path.join(base, 'outside', 'secret.txt'), 'secret');
+    await writeFile(path.join(base, 'proj', 'inside.txt'), 'ok');
+    await symlink(path.join(base, 'outside', 'secret.txt'), path.join(base, 'proj', 'leak.txt'));
+    await symlink('../outside', path.join(base, 'proj', 'linkdir'));
+    await symlink('pages', path.join(base, 'proj', 'alias')); // stays inside
+    scope = {
+      tools: ['Read', 'Write', 'Grep'],
+      roots: await scopeRoots(path.join(base, 'proj')),
+      label: 'the project',
+    };
+  });
+  afterAll(() => rm(base, { recursive: true, force: true }));
+
+  it('denies symlinks that resolve outside the scope', async () => {
+    for (const file_path of ['leak.txt', 'linkdir/secret.txt', path.join(base, 'proj', 'leak.txt')]) {
+      expect((await resolvedToolGuard(scope, 'Read', { file_path })).behavior).toBe('deny');
+    }
+    expect((await resolvedToolGuard(scope, 'Grep', { pattern: 's', path: 'linkdir' })).behavior).toBe(
+      'deny',
+    );
+    expect(
+      (await resolvedToolGuard(scope, 'Write', { file_path: 'linkdir/new.md', content: 'x' })).behavior,
+    ).toBe('deny');
+  });
+
+  it('allows real files, new files and symlinks that stay inside', async () => {
+    expect((await resolvedToolGuard(scope, 'Read', { file_path: 'inside.txt' })).behavior).toBe('allow');
+    expect(
+      (await resolvedToolGuard(scope, 'Write', { file_path: 'pages/new/deep.md', content: 'x' }))
+        .behavior,
+    ).toBe('allow');
+    expect((await resolvedToolGuard(scope, 'Read', { file_path: 'alias/x.md' })).behavior).toBe('allow');
+    expect((await resolvedToolGuard(scope, 'Grep', { pattern: 's' })).behavior).toBe('allow');
   });
 });
 
