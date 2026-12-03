@@ -4,7 +4,6 @@ import {
   mkdtemp,
   readFile,
   readdir,
-  realpath,
   rename,
   rm,
   stat,
@@ -16,6 +15,14 @@ import path from 'node:path';
 import { query, type SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { getDb } from '../db/connection.js';
 import { parseFrontmatter } from './wiki-reader.js';
+import {
+  lockedDownOptions,
+  scopeRoots,
+  scopedToolGuard,
+  type ScopedTool,
+  type ToolDecision,
+  type ToolScope,
+} from './agent-lockdown.js';
 
 const WIKI_ROOT = path.join(os.homedir(), '.pinloom', 'wiki');
 const PAGES_DIR = path.join(WIKI_ROOT, 'pages');
@@ -799,64 +806,27 @@ export interface PageChange {
   op: 'replace' | 'archive';
 }
 
-// The only tools the sync agent gets, and the input key holding each one's path.
-const SANDBOX_TOOL_PATH_KEY = {
-  Read: 'file_path',
-  Edit: 'file_path',
-  Write: 'file_path',
-  Glob: 'path',
-  Grep: 'path',
-} as const;
-export const SANDBOX_TOOLS = Object.keys(SANDBOX_TOOL_PATH_KEY);
+// The only tools the sync agent gets.
+export const SANDBOX_TOOLS: readonly ScopedTool[] = ['Read', 'Edit', 'Write', 'Glob', 'Grep'];
 
-export type SandboxDecision =
-  | { behavior: 'allow'; updatedInput: Record<string, unknown> }
-  | { behavior: 'deny'; message: string };
+function sandboxScope(roots: string | readonly string[]): ToolScope {
+  return {
+    tools: SANDBOX_TOOLS,
+    roots: typeof roots === 'string' ? [roots] : roots,
+    label: 'the wiki sandbox',
+    hint: 'Use only files under pages/ in your working directory.',
+  };
+}
 
 // HARD sandbox containment (exported for tests), run as the agent's
-// `canUseTool`. Only the SANDBOX_TOOLS are allowed, and only on paths inside the
-// sandbox — reads included, so injected text in a transcript can't pull other
-// files into a proposal. `roots` lists every spelling of the sandbox dir: on
-// macOS the tempdir is reachable as both /var/... and /private/var/..., and the
-// agent sees the latter.
-//
-// This only works because runSandboxedSync does NOT use bypassPermissions or
-// list Write/Edit in allowedTools: either one auto-approves the call before
-// canUseTool is ever asked.
+// `canUseTool` — see scopedToolGuard. `roots` lists every spelling of the
+// sandbox dir (macOS /var vs /private/var).
 export function sandboxToolGuard(
   roots: string | readonly string[],
   toolName: string,
   input: Record<string, unknown>,
-): SandboxDecision {
-  if (!Object.hasOwn(SANDBOX_TOOL_PATH_KEY, toolName)) {
-    return { behavior: 'deny', message: `Refused: ${toolName} is not available in the wiki sandbox.` };
-  }
-  // A glob can point outside the search root on its own (absolute, ~, ..).
-  const glob = toolName === 'Glob' ? input.pattern : toolName === 'Grep' ? input.glob : undefined;
-  if (
-    typeof glob === 'string' &&
-    (path.isAbsolute(glob) || glob.startsWith('~') || glob.split(/[\\/]/).includes('..'))
-  ) {
-    return {
-      behavior: 'deny',
-      message: `Refused: ${toolName} pattern must stay inside the wiki sandbox (relative, no "..").`,
-    };
-  }
-  const target = input[SANDBOX_TOOL_PATH_KEY[toolName as keyof typeof SANDBOX_TOOL_PATH_KEY]];
-  if (target === undefined) return { behavior: 'allow', updatedInput: input }; // defaults to cwd
-  if (typeof target !== 'string') {
-    return { behavior: 'deny', message: `Refused: ${toolName} needs a path inside the wiki sandbox.` };
-  }
-  const inside = (Array.isArray(roots) ? roots : [roots as string]).some((root) => {
-    const rel = path.relative(root, path.resolve(root, target));
-    return !rel.startsWith('..') && !path.isAbsolute(rel);
-  });
-  return inside
-    ? { behavior: 'allow', updatedInput: input }
-    : {
-        behavior: 'deny',
-        message: `Refused: ${toolName} outside the wiki sandbox. Use only files under pages/ in your working directory.`,
-      };
+): ToolDecision {
+  return scopedToolGuard(sandboxScope(roots), toolName, input);
 }
 
 const CONVENTIONS_PAGE_RE = /^conventions-.*\.md$/;
@@ -1004,8 +974,8 @@ export async function runSandboxedSync(args: {
   try {
     // The agent sees the resolved path (/private/var/... on macOS), so the
     // guard must accept both spellings of the sandbox dir.
-    const realRoot = await realpath(tmpRoot);
-    const roots = [tmpRoot, realRoot];
+    const roots = await scopeRoots(tmpRoot);
+    const realRoot = roots[1];
     const schemaFile = path.join(tmpRoot, '_schema.md');
     const catalog = buildWikiCatalog({
       schema: existsSync(schemaFile) ? await readFile(schemaFile, 'utf8') : null,
@@ -1038,10 +1008,6 @@ export async function runSandboxedSync(args: {
       () => abortController.abort(),
       SANDBOX_TIMEOUT_MS,
     );
-    const guard = async (
-      toolName: string,
-      input: Record<string, unknown>,
-    ): Promise<SandboxDecision> => sandboxToolGuard(roots, toolName, input);
     const sandboxAddendum =
       '\n\n## Sandbox (IMPORTANT)\nYour working directory is the wiki root. Read and write only files inside it (`pages/<name>.md`); any other path is refused. Your only tools are Read, Edit, Write, Glob and Grep.';
     let result: SDKResultMessage | null = null;
@@ -1053,22 +1019,10 @@ export async function runSandboxedSync(args: {
           systemPrompt: buildSyncSystemPrompt(scopes, { sandbox: true }) + sandboxAddendum,
           model,
           maxTurns: 30,
-          // Locked down: exactly these tools, nothing from the user's
-          // settings, hooks or MCP servers, and every call the CLI doesn't
-          // auto-allow is decided by the guard. Never bypassPermissions (or
-          // Write/Edit in allowedTools): both approve calls before canUseTool
-          // runs, which once left the guard dead and the agent with Bash,
-          // WebFetch and every user MCP tool.
-          tools: SANDBOX_TOOLS,
-          permissionMode: 'default',
-          canUseTool: guard,
-          settingSources: [],
-          mcpServers: {},
-          strictMcpConfig: true,
+          // Exactly SANDBOX_TOOLS, guarded to the sandbox; nothing from the
+          // user's settings, hooks or MCP servers; no transcript left behind.
+          ...lockedDownOptions(sandboxScope(roots)),
           abortController,
-          // Throwaway run in a tempdir — don't leave a transcript folder in
-          // ~/.claude/projects for every attempt.
-          persistSession: false,
         } as Parameters<typeof query>[0]['options'],
       });
       try {

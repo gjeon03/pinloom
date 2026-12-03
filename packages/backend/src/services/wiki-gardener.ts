@@ -18,6 +18,7 @@ import { getWikiRoot } from './wiki-reader.js';
 import { createProposal } from './wiki-proposals.js';
 import { readVectors } from './vector-store.js';
 import { WIKI_VECTORS } from './wiki-indexer.js';
+import { lockedDownOptions, scopeRoots } from './agent-lockdown.js';
 
 export interface DuplicateCandidate {
   a: string; // page docId (e.g. "react-hooks-patterns.md")
@@ -82,19 +83,26 @@ const KINDS = new Set<WikiProposalKind>(['edit_section', 'archive_page']);
 
 export type RunAgent = (prompt: string, model: string) => Promise<string>;
 
-// Real SDK call: read-only (no Edit/Write tools), collect the final text.
+// Real SDK call: read-only, confined to the wiki — the gardener never writes;
+// its proposals go through createProposal and the human gate. Collects the
+// final text.
 const defaultRunAgent: RunAgent = async (prompt, model) => {
+  const roots = await scopeRoots(getWikiRoot());
   const abortController = new AbortController();
   const timer = setTimeout(() => abortController.abort(), GARDENER_TIMEOUT_MS);
   const q = query({
     prompt,
     options: {
-      cwd: getWikiRoot(),
+      cwd: roots[1],
       systemPrompt: GARDENER_SYSTEM_PROMPT,
       model,
       maxTurns: 20,
-      permissionMode: 'bypassPermissions',
-      allowedTools: ['Read', 'Glob', 'Grep'],
+      ...lockedDownOptions({
+        tools: ['Read', 'Glob', 'Grep'],
+        roots,
+        label: 'the wiki',
+        hint: 'Read only files under your working directory (the wiki root).',
+      }),
       abortController,
     } as Parameters<typeof query>[0]['options'],
   });

@@ -8,6 +8,7 @@
 // produces a read-only document for a person, not a new session.
 import { createHash } from 'node:crypto';
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { lockedDownOptions } from './agent-lockdown.js';
 import { getDb } from '../db/connection.js';
 import { localDateOf } from './timeline/capture.js';
 import { getUiConfig } from './ui-config.js';
@@ -47,8 +48,8 @@ async function run(system: string, prompt: string): Promise<string> {
       // Headroom: a single text distill is normally 1 turn, but a stray
       // thinking/format step shouldn't trip "max turns (1)" → 500.
       maxTurns: 6,
-      permissionMode: 'bypassPermissions',
-      allowedTools: [],
+      // No tools at all, nothing from the user's settings or MCP servers.
+      ...lockedDownOptions(),
       abortController,
     } as Parameters<typeof query>[0]['options'],
   });

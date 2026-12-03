@@ -16,6 +16,7 @@
 
 import type { Database } from 'better-sqlite3';
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { lockedDownOptions } from './agent-lockdown.js';
 import { searchMessagesHybrid } from './message-search.js';
 import type { EmbeddingProvider } from './embeddings/types.js';
 import { getProjectWikiSlugByProjectId } from './wiki-sync.js';
@@ -65,8 +66,8 @@ const defaultRunRecap: RunRecap = async (prompt, system, model) => {
       systemPrompt: system,
       model,
       maxTurns: 1,
-      permissionMode: 'bypassPermissions',
-      allowedTools: [],
+      // No tools at all, nothing from the user's settings or MCP servers.
+      ...lockedDownOptions(),
       abortController,
     } as Parameters<typeof query>[0]['options'],
   });

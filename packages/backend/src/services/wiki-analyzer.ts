@@ -9,6 +9,7 @@ import { getDb } from '../db/connection.js';
 import { getProjectWikiSlugByProjectId, runOnWikiChain } from './wiki-sync.js';
 import { getPagesDir } from './wiki-reader.js';
 import { createProposal } from './wiki-proposals.js';
+import { lockedDownOptions, scopeRoots } from './agent-lockdown.js';
 
 interface ProjectRow {
   id: string;
@@ -71,10 +72,9 @@ Skip:
 
 ## Constraints
 
-- You are READ-ONLY. Allowed tools: Read, Glob, Grep, Bash.
-- Use Bash ONLY for read-only inspection (\`ls\`, \`cat\`, \`tree\`,
-  \`wc\`, \`find\`, \`head\`, \`tail\`). Never run state-changing commands,
-  installers, builds, tests, or git mutations.
+- You are READ-ONLY. Your only tools are Read, Glob and Grep, and they
+  reach only files inside the project directory.
+- List files with Glob (e.g. \`*\`, \`src/**/*.ts\`) and open them with Read.
 - Hard cap: at most ~50 file reads. Be selective — start with
   \`package.json\` / \`pyproject.toml\` / \`go.mod\` etc., the README,
   \`tsconfig.json\`, then sample 3-5 representative source files.
@@ -357,10 +357,15 @@ export async function runConventionsAnalysis(
         systemPrompt,
         model: options?.model ?? DEFAULT_ANALYZE_MODEL,
         maxTurns: 30,
-        permissionMode: 'bypassPermissions',
-        // Read-only toolset — no Write/Edit, so the agent cannot modify
-        // the codebase. The system prompt forbids state-changing Bash.
-        allowedTools: ['Read', 'Glob', 'Grep', 'Bash(command:*)'],
+        // Read-only and confined to the project: no Bash or Write/Edit, so a
+        // prompt injection in the codebase can't run commands, change files
+        // or read anything outside it.
+        ...lockedDownOptions({
+          tools: ['Read', 'Glob', 'Grep'],
+          roots: await scopeRoots(analyzeCwd),
+          label: 'the project',
+          hint: 'Read only files inside the project directory.',
+        }),
         abortController,
         includePartialMessages: false,
       } as Parameters<typeof query>[0]['options'],
