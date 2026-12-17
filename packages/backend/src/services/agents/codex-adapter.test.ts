@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,7 +15,8 @@ describe('codexAdapter with MCP servers', () => {
   let root: string;
 
   beforeEach(() => {
-    root = mkdtempSync(path.join(tmpdir(), 'pinloom-codex-adapter-'));
+    // Resolved, because macOS's tmpdir is itself behind a symlink.
+    root = realpathSync(mkdtempSync(path.join(tmpdir(), 'pinloom-codex-adapter-')));
     // Stand-in CLI: records the CODEX_HOME it was given and where its auth.json
     // points, then reports a finished turn.
     const bin = path.join(root, 'codex');

@@ -9,14 +9,6 @@
 import { realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 
-function sameFile(a: string, b: string): boolean {
-  try {
-    return realpathSync(a) === realpathSync(b);
-  } catch {
-    return false; // either side missing, or a dangling link
-  }
-}
-
 /**
  * Point `targetHome`'s auth files at the originals in `sourceHome`, replacing
  * any copy already there. Without an original the target is left untouched: a
@@ -24,17 +16,19 @@ function sameFile(a: string, b: string): boolean {
  */
 export function linkCodexAuth(sourceHome: string, targetHome: string): void {
   for (const filename of ['auth.json', 'auth.json.bak']) {
-    const source = path.resolve(sourceHome, filename);
     const target = path.join(targetHome, filename);
     const staged = `${target}.link-${process.pid}`;
     try {
-      realpathSync(source); // throws when there is no original
-      // Already linked, or both homes are the same directory (pinloom started
-      // from inside a codex session), where replacing would destroy the login.
-      if (sameFile(source, target)) continue;
+      // Fully resolved (throws when there is no original): `sourceHome` may be
+      // another session's home, when pinloom was started from inside one, and a
+      // link to that session's link would break once it is closed.
+      const original = realpathSync.native(path.join(sourceHome, filename));
+      // The target may itself be the original, for the same reason. Replacing it
+      // would destroy the login.
+      if (path.join(realpathSync.native(targetHome), filename) === original) continue;
       // Rename over the target so a running codex never sees it missing.
       rmSync(staged, { force: true });
-      symlinkSync(source, staged);
+      symlinkSync(original, staged);
       renameSync(staged, target);
     } catch {
       // best-effort — codex surfaces its own auth errors if missing

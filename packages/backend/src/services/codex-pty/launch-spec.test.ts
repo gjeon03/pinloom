@@ -4,7 +4,9 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +20,8 @@ describe('buildCodexLaunch', () => {
   let home: string;
 
   beforeEach(() => {
-    home = mkdtempSync(path.join(tmpdir(), 'pinloom-codex-launch-'));
+    // Resolved, because macOS's tmpdir is itself behind a symlink.
+    home = realpathSync(mkdtempSync(path.join(tmpdir(), 'pinloom-codex-launch-')));
     process.env.HOME = home;
     process.env.CODEX_HOME = path.join(home, '.codex');
   });
@@ -120,6 +123,38 @@ describe('buildCodexLaunch', () => {
       const codexHome = launch('old-session');
 
       expect(readFileSync(path.join(codexHome, 'auth.json'), 'utf8')).toBe('only login left');
+    });
+
+    it('links past another session home, so closing that session breaks nothing', () => {
+      writeAuth(path.join(home, '.codex'), 'login');
+      const a = launch('session-a');
+
+      // pinloom started from inside session A inherits A's CODEX_HOME.
+      process.env.CODEX_HOME = a;
+      const b = launch('session-b');
+      rmSync(a, { recursive: true });
+
+      expect(readFileSync(path.join(b, 'auth.json'), 'utf8')).toBe('login');
+    });
+
+    it('repairs a link whose target is gone', () => {
+      writeAuth(path.join(home, '.codex'), 'login');
+      const sessionHome = path.join(home, '.pinloom', 'codex-homes', 'moved');
+      mkdirSync(sessionHome, { recursive: true });
+      symlinkSync(path.join(home, 'gone', 'auth.json'), path.join(sessionHome, 'auth.json'));
+
+      launch('moved');
+
+      expect(readFileSync(path.join(sessionHome, 'auth.json'), 'utf8')).toBe('login');
+    });
+
+    it('resolves a relative CODEX_HOME against the cwd, not the session home', () => {
+      writeAuth(path.join(home, '.codex'), 'login');
+      process.env.CODEX_HOME = path.relative(process.cwd(), path.join(home, '.codex'));
+
+      const codexHome = launch('relative');
+
+      expect(readFileSync(path.join(codexHome, 'auth.json'), 'utf8')).toBe('login');
     });
 
     it('does not link a login to itself when CODEX_HOME is already the session home', () => {
