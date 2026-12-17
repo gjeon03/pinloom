@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -72,6 +80,58 @@ describe('buildCodexLaunch', () => {
     expect(readFileSync(path.join(rebuilt.codexHome, 'AGENTS.md'), 'utf8')).toBe(
       'Updated instructions.',
     );
+  });
+
+  describe('auth.json', () => {
+    const launch = (sessionId: string) =>
+      buildCodexLaunch({ sessionId, cwd: '/tmp/project', systemPrompt: '' }).codexHome;
+    const writeAuth = (dir: string, token: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, 'auth.json'), token);
+    };
+
+    it('shares one login across sessions, so a refresh in one reaches the others', () => {
+      const original = path.join(home, '.codex', 'auth.json');
+      writeAuth(path.join(home, '.codex'), 'token-1');
+
+      const a = launch('session-a');
+      const b = launch('session-b');
+      expect(readlinkSync(path.join(a, 'auth.json'))).toBe(original);
+
+      writeFileSync(path.join(a, 'auth.json'), 'token-2');
+      expect(readFileSync(original, 'utf8')).toBe('token-2');
+      expect(readFileSync(path.join(b, 'auth.json'), 'utf8')).toBe('token-2');
+    });
+
+    it('replaces the copy an earlier version left in an existing session home', () => {
+      const original = path.join(home, '.codex', 'auth.json');
+      writeAuth(path.join(home, '.codex'), 'current');
+      writeAuth(path.join(home, '.pinloom', 'codex-homes', 'old-session'), 'stale copy');
+
+      const codexHome = launch('old-session');
+
+      expect(readlinkSync(path.join(codexHome, 'auth.json'))).toBe(original);
+      expect(readFileSync(original, 'utf8')).toBe('current');
+    });
+
+    it('keeps an existing copy when there is no original to link to', () => {
+      writeAuth(path.join(home, '.pinloom', 'codex-homes', 'old-session'), 'only login left');
+
+      const codexHome = launch('old-session');
+
+      expect(readFileSync(path.join(codexHome, 'auth.json'), 'utf8')).toBe('only login left');
+    });
+
+    it('does not link a login to itself when CODEX_HOME is already the session home', () => {
+      const sessionHome = path.join(home, '.pinloom', 'codex-homes', 'nested');
+      writeAuth(sessionHome, 'login');
+      process.env.CODEX_HOME = sessionHome;
+
+      launch('nested');
+
+      expect(lstatSync(path.join(sessionHome, 'auth.json')).isFile()).toBe(true);
+      expect(readFileSync(path.join(sessionHome, 'auth.json'), 'utf8')).toBe('login');
+    });
   });
 
   it('inherits the user MCP servers, with pinloom winning a name collision', () => {

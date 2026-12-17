@@ -13,15 +13,17 @@
 //     mkdtemp that's cleaned on teardown, so `codex resume <id>` can find the
 //     rollout across reconnects/restarts.
 //
-// NEVER writes to the user's real ~/.codex — we point CODEX_HOME at our own dir.
-// It is only READ from: auth.json is copied over so the spawned codex stays
-// logged in, and its `[mcp_servers.*]` tables are inherited into the generated
+// pinloom NEVER writes to the user's real ~/.codex — we point CODEX_HOME at our
+// own dir. Its `[mcp_servers.*]` tables are inherited into the generated
 // config.toml (see codex-user-config.ts) so a session isn't left with no MCP.
+// auth.json is linked, not copied (see codex-auth-link.ts), so the spawned codex
+// itself does write there when it refreshes the shared login.
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { McpStdioServerConfig } from '../agents/types.js';
+import { linkCodexAuth } from '../codex-auth-link.js';
 import { inheritedMcpServerToml } from '../codex-user-config.js';
 
 // TOML string escaping — mirrors codex-adapter.ts's helper (duplicated, not
@@ -81,7 +83,7 @@ export function codexHomeFor(sessionId: string): string {
  */
 export function buildCodexLaunch(input: CodexLaunchInput): BuiltCodexLaunch {
   const codexHome = codexHomeFor(input.sessionId);
-  // 0700: this dir holds a copy of the user's auth.json (token at rest). Mirror
+  // 0700: this dir exposes the user's login and holds session transcripts. Mirror
   // codex-adapter's mkdtemp (owner-only) — don't leave it umask-default (0755).
   mkdirSync(codexHome, { recursive: true, mode: 0o700 });
   try {
@@ -90,18 +92,10 @@ export function buildCodexLaunch(input: CodexLaunchInput): BuiltCodexLaunch {
     // best-effort
   }
 
-  // Keep the spawned codex logged in by copying the user's auth (refresh each spawn).
+  // Keep the spawned codex logged in. Also converts the copy that a home created
+  // by an earlier version still holds.
   const sourceHome = process.env.CODEX_HOME ?? path.join(homedir(), '.codex');
-  for (const filename of ['auth.json', 'auth.json.bak']) {
-    const src = path.join(sourceHome, filename);
-    if (existsSync(src)) {
-      try {
-        copyFileSync(src, path.join(codexHome, filename));
-      } catch {
-        // best-effort — codex surfaces its own auth errors if missing
-      }
-    }
-  }
+  linkCodexAuth(sourceHome, codexHome);
 
   // config.toml: pre-trust the cwd (so the headless TUI skips the trust dialog and
   // can load our config), enable hooks off, and declare our MCP server(s).

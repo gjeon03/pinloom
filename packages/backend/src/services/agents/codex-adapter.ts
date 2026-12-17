@@ -17,15 +17,10 @@
 // next turn. Closing the stream lets the loop exit cleanly.
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import {
-  copyFileSync,
-  existsSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import { linkCodexAuth } from '../codex-auth-link.js';
 import { inheritedMcpServerToml } from '../codex-user-config.js';
 import { UserPromptStream } from './message-stream.js';
 import type {
@@ -111,7 +106,7 @@ function tomlStringArray(values: string[]): string {
 }
 
 // Build a temporary CODEX_HOME directory containing a generated
-// `config.toml` with our MCP server block, plus a copy of the user's
+// `config.toml` with our MCP server block, plus a link to the user's
 // existing auth (`auth.json`) so the spawned codex still recognizes the
 // logged-in account. Returns the directory path and the env overrides
 // the caller should merge into the spawn env. Caller is responsible for
@@ -126,17 +121,9 @@ function buildCodexHome(
     process.env.CODEX_HOME ?? path.join(homedir(), '.codex');
   const dir = mkdtempSync(path.join(tmpdir(), 'pinloom-codex-home-'));
 
-  // Bring over auth so the spawned codex stays logged in.
-  for (const filename of ['auth.json', 'auth.json.bak']) {
-    const src = path.join(sourceHome, filename);
-    if (existsSync(src)) {
-      try {
-        copyFileSync(src, path.join(dir, filename));
-      } catch {
-        // best-effort — codex will surface its own auth errors if missing
-      }
-    }
-  }
+  // Share auth so the spawned codex stays logged in. Removing the temp home
+  // later only drops the link.
+  linkCodexAuth(sourceHome, dir);
 
   const lines: string[] = [];
   // Ours first; the user's own [mcp_servers.*] are appended below with any
